@@ -3,6 +3,7 @@
 use crate::rig::{self, Outfit, Rig, CASUAL, PAJAMAS, T_BODY, T_FACE};
 use crate::talk::{self, Said, Talk};
 use lilith_life::dialogue::{action_anim, Clock};
+use lilith_life::i18n;
 use lilith_life::lines::Filter;
 use lilith_life::mood::{Poke, SULK_MS};
 use regex::Regex;
@@ -87,6 +88,9 @@ pub struct Pet {
     walk: Option<(i32, f64, f64)>,   // (direction, seconds left, sub-pixel carry)
     /// Physical px the window should move this frame (walk root motion); win.rs takes it.
     pub walk_step: i32,
+    last_tool_bubble: f64,
+    claude_over: String,        // day keys: the late-work lines once a day each
+    claude_late: String,
 }
 
 enum Later { Comeback(i64), AfternoonNap(i64) }
@@ -96,7 +100,7 @@ impl Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0 }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new() }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -247,6 +251,7 @@ impl Pet {
             }
             Input::Up => {
                 let Some(d) = self.down.take() else { return };
+                self.talk.dismiss();
                 if !self.dragging { self.look_at_you(2.5); }
                 if self.patting { self.stop_pat(rig); }
                 if self.dragging { self.dragging = false; self.falling = true; return; }   // keeps the falling loop until landed()
@@ -296,6 +301,57 @@ impl Pet {
         self.falling = false;
         let falled = rig.outfit.falled;
         if rig.has(falled) { self.play(rig, falled); } else { self.idle(rig); }
+    }
+
+    /// pet.js onClaudeEvent: a Claude Code hook event (already slimmed by the receiver).
+    pub fn on_claude(&mut self, rig: &mut Rig, evt: &serde_json::Value) {
+        if self.dragging || self.tucked { return; }
+        let ev = evt["hook_event_name"].as_str().unwrap_or("");
+        let t = &evt["tool_input"];
+        if ev != "PreToolUse" {   // Claude needs her: stop walking / wake up (shortcut: no seated poses yet, so she always reacts standing)
+            if self.walk.take().is_some() { self.walk_step = 0; }
+            self.dozing = false;
+            if self.back_turned { self.back_turned = false; self.busy = false; }
+        }
+        let pj = std::ptr::eq(rig.outfit, &PAJAMAS) as usize;
+        let anim_for = move |k: &str| rig::CLAUDE_ANIM.iter().find(|(e, _)| *e == k).map(|(_, a)| a[pj]);
+        let c = Clock::now();
+        self.talk.mem.note_late_work(&c);
+        // the game noticing you code: late (21-24 h) = Overtime, after midnight = stay-up talk, once a day each
+        let day = c.date_key();
+        if ev == "UserPromptSubmit" && c.hour >= 21 && self.claude_over != day && self.rand() < 0.5 { self.claude_over = day; let s = self.talk.fire("Overtime", None, false); self.apply(rig, s); return; }
+        if ev == "UserPromptSubmit" && c.hour < 5 && self.claude_late != day { self.claude_late = day; let s = self.talk.fire("SleepStayUpTalk", None, false); self.apply(rig, s); return; }
+        if ev == "SessionStart" && self.rand() < 0.3 { let s = self.talk.fire("AppAwareCoding", None, false); if self.apply(rig, s) { return; } }
+        let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+        match ev {
+            "SessionStart" | "UserPromptSubmit" | "Notification" | "Stop" => {
+                if let Some(a) = anim_for(ev) { self.play(rig, a); }
+                let text = match ev {
+                    "SessionStart" => self.talk.tr("claude.start"),
+                    "UserPromptSubmit" => i18n::t(&self.talk.lang, "claude.task", &[("p", &cut(evt["prompt"].as_str().unwrap_or(""), 90))]),
+                    "Notification" => evt["message"].as_str().filter(|m| !m.is_empty()).map_or_else(|| self.talk.tr("claude.needs"), str::to_owned),
+                    _ => self.talk.tr("claude.done"),   // shortcut: with a reply 1.0.3 streams an Ollama summary instead (Phase 5)
+                };
+                self.talk.show(&text, if ev == "Notification" { 0.0 } else { 4000.0 });   // Notification: stays until you click her
+                if ev == "Notification" && evt.get("demo").is_none() { self.talk.attention_voice(); }
+            }
+            "PreToolUse" => {
+                let tool = evt["tool_name"].as_str().unwrap_or("");
+                let has = |ks: &[&str]| ks.iter().any(|k| tool.contains(k));
+                let kind = if has(&["Edit", "Write", "Notebook"]) { "Edit" } else if has(&["Read", "Grep", "Glob", "LS"]) { "Read" } else if has(&["Bash", "PowerShell"]) { "Bash" } else { return };
+                if !self.busy { if let Some(a) = anim_for(kind) { self.play(rig, a); } }
+                if self.t - self.last_tool_bubble < 1.5 { return; }   // tool calls come in bursts
+                self.last_tool_bubble = self.t;
+                let s = |k: &str| t[k].as_str().unwrap_or("").to_owned();
+                let file = s("file_path");
+                let what = if kind == "Bash" { cut(&[s("description"), s("command")].into_iter().find(|x| !x.is_empty()).unwrap_or_default(), 80) }
+                    else { file.rsplit(['/', '\\']).next().filter(|b| !b.is_empty()).map_or_else(|| s("pattern"), str::to_owned) };
+                let key = match kind { "Edit" => "claude.edit", "Read" => "claude.read", _ => "claude.run" };
+                // shortcut: 1.0.3's bubble click opens Explorer at the file; the Rust bubble isn't clickable yet
+                self.talk.show(&i18n::t(&self.talk.lang, key, &[("w", &what)]), if file.is_empty() { 2500.0 } else { 4000.0 });
+            }
+            _ => {}
+        }
     }
 
     /// life.js walk: the rig's root motion moves the window (win.rs applies walk_step), 2.5-6.5 s.
@@ -741,5 +797,17 @@ mod tests {
         step(&mut pet, &mut rig, 900, (0, 0));
         assert_eq!(rig.current(T_BODY).unwrap().1, CASUAL.idle);
         assert_eq!(rig.ctl.skeleton.scale_x(), 1.0);
+        // Claude Code: a Bash tool call -> magic cast + "Running ..." bubble; Notification sticks until a click
+        pet.on_claude(&mut rig, &serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "cargo test"}}));
+        assert_eq!(rig.current(T_BODY).unwrap().1, "stand_casual_magic_cast");
+        step(&mut pet, &mut rig, 10, (0, 0));
+        assert_eq!(pet.talk.bubble().unwrap().0, "Running cargo test");
+        pet.on_claude(&mut rig, &serde_json::json!({"hook_event_name": "Notification", "message": "Claude needs your permission", "demo": true}));
+        step(&mut pet, &mut rig, 1200, (0, 0));
+        assert_eq!(pet.talk.bubble().unwrap().0, "Claude needs your permission");
+        pet.input(&mut rig, &v, Input::Down(b.0, b.1));
+        pet.input(&mut rig, &v, Input::Up);
+        step(&mut pet, &mut rig, 60, (0, 0));
+        assert!(pet.talk.bubble().is_none_or(|(t, _)| t != "Claude needs your permission"));
     }
 }

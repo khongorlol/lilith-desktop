@@ -34,7 +34,8 @@ struct Shared {
     hover: AtomicBool,
     tucked: AtomicBool,
     pajamas: AtomicBool,
-    reload: AtomicBool,   // size / screen / quality changed: the render thread starts over at the new window size
+    reload: AtomicBool,
+    hooks: Mutex<std::sync::mpsc::Receiver<serde_json::Value>>,   // Claude Code hook events from the receiver thread   // size / screen / quality changed: the render thread starts over at the new window size
     work_area: Mutex<RECT>,
     error: Mutex<Option<String>>,
 }
@@ -278,7 +279,11 @@ pub fn run() -> std::result::Result<(), String> {
         bounds.right = x + w;
     }
     let (w, h) = ((bounds.right - bounds.left) as u32, (bounds.bottom - bounds.top) as u32);
-    let s = Arc::new(Shared { hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
+    // Claude Code hooks (main.js startHookServer). Port busy (1.0.x running, another app): no reactions, all else works.
+    let (hook_tx, hook_rx) = std::sync::mpsc::channel();
+    let port = lilith_core::receiver::port_from_env();
+    match lilith_core::receiver::start(port, hook_tx) { Ok(a) => log(&format!("hooks on {a}")), Err(e) => log(&format!("hook port {port} busy: {e}")) }
+    let s = Arc::new(Shared { hooks: Mutex::new(hook_rx), hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
         input: Mutex::new(Vec::new()), quit: AtomicBool::new(false), hover: AtomicBool::new(false), tucked: AtomicBool::new(false), pajamas: AtomicBool::new(false), reload: AtomicBool::new(false),
         work_area: Mutex::new(work), error: Mutex::new(None) });
     let _ = SHARED.set(s.clone());
@@ -480,6 +485,10 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 }
                 perch = id.and_then(|id| wins.iter().find(|r| r.id == id)).map(|r| (r.id, x - r.x as i32));
             }
+        }
+        while let Some(evt) = s.hooks.lock().unwrap().try_recv().ok() {
+            log(&format!("claude {} {}{}", evt["hook_event_name"].as_str().unwrap_or(""), evt["tool_name"].as_str().unwrap_or(""), if pet.tucked { " (tucked, ignored)" } else { "" }));
+            if tuck_anim.is_none() { pet.on_claude(&mut rig, &evt); }
         }
         if let pet::Act::StartDrag { grab } = pet.tick(&mut rig, &view, (cur.x, cur.y), dt) {
             if fall.take().is_some() { pet.caught(); }   // caught mid-fall

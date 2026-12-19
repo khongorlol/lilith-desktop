@@ -161,4 +161,16 @@ impl Talk {
     }
 
     pub fn stop(&mut self) { self.chain = None; }
+
+    /// A bubble that stays until clicked (Claude needs you) fades out on a click on her.
+    pub fn dismiss(&mut self) { if let Some(s) = self.shown.as_mut().filter(|s| s.until.is_none()) { s.until = Some(self.t); } }
+
+    /// A voiced line that fits now, voice only, to get your attention (pet.js Notification).
+    pub fn attention_voice(&mut self) {
+        if self.audio.speaking() || self.lines.is_empty() { return; }
+        let c = Clock::now();
+        let Some(l) = self.lines.say_line(Filter::Any, c.hour, c.weekday, self.song.is_some(), &self.voice, &mut self.rng) else { return };
+        let sound = l.sound_id.clone();
+        if let Some(v) = self.lines.voice(&sound, &self.voice) { self.audio.play(&v, true); }
+    }
 }
