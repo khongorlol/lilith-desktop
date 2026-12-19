@@ -9,6 +9,10 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows_numerics::{Matrix3x2, Vector2};
 
 const HLSL: &str = r#"
 cbuffer Cam : register(b0) { float4 xf; float4 uvs; };   // x' = (x - xf.x) * xf.z, y' = (y - xf.y) * xf.w; uv * uvs.xy (padded BC pages)
@@ -49,7 +53,14 @@ pub struct Gfx {
     raster: ID3D11RasterizerState,
     textures: Vec<Option<(ID3D11ShaderResourceView, [f32; 2])>>,
     pub size: (u32, u32),
+    d2d: ID2D1DeviceContext,
+    d2d_target: Option<ID2D1Bitmap1>,
+    dwrite: IDWriteFactory,
+    fonts: Option<(f32, IDWriteTextFormat)>,
 }
+
+/// The speech bubble as pet.js styles it: white, rounded, a dark offset shadow, ink text, centred over her head.
+pub struct Bubble<'a> { pub text: &'a str, pub bottom: f32, pub opacity: f32, pub dpi: f32 }
 
 fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     let mut code = None;
@@ -154,8 +165,11 @@ impl Gfx {
         let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ..Default::default() };
         let (mut sampler, mut raster) = (None, None);
         unsafe { device.CreateSamplerState(&sd, Some(&mut sampler))?; device.CreateRasterizerState(&rd, Some(&mut raster))?; }
+        let d2d = unsafe { D2D1CreateDevice(&dxgi, None)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
+        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let mut g = Gfx { device, ctx, swap, rtv: None, _dcomp: dcomp, _target: target, _visual: visual, vs: vs.unwrap(), ps: ps.unwrap(), layout: layout.unwrap(),
-            cbuf, vbuf, ibuf, vcap, icap, blends, sampler: sampler.unwrap(), raster: raster.unwrap(), textures: vec![], size: (w, h) };
+            cbuf, vbuf, ibuf, vcap, icap, blends, sampler: sampler.unwrap(), raster: raster.unwrap(), textures: vec![], size: (w, h),
+            d2d, d2d_target: None, dwrite, fonts: None };
         g.make_rtv()?;
         Ok(g)
     }
@@ -171,7 +185,8 @@ impl Gfx {
     pub fn resize(&mut self, w: u32, h: u32) -> Result<()> {
         if (w, h) == self.size || w == 0 || h == 0 { return Ok(()); }
         self.rtv = None;
-        unsafe { self.ctx.ClearState(); self.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?; }
+        self.d2d_target = None;
+        unsafe { self.d2d.SetTarget(None); self.ctx.ClearState(); self.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?; }
         self.size = (w, h);
         self.make_rtv()
     }
@@ -270,6 +285,53 @@ impl Gfx {
                 vbase += r.vertices.len() as i32;
                 ibase += r.indices.len() as u32;
             }
+        }
+        Ok(())
+    }
+
+    /// Draw the speech bubble over this frame (after `draw`). bottom: px y its bottom edge sits at.
+    pub fn bubble(&mut self, b: &Bubble) -> Result<()> {
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let size = (w / b.dpi * 0.044).clamp(10.0, 15.0) * b.dpi;   // clamp(10px, 4.4vw, 15px)
+        if self.fonts.as_ref().is_none_or(|f| f.0 != size) {
+            let fmt = unsafe { self.dwrite.CreateTextFormat(windows::core::w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, windows::core::w!(""))? };
+            unsafe { fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * 1.4, size * 1.1)?; }
+            self.fonts = Some((size, fmt));
+        }
+        if self.d2d_target.is_none() {
+            let surf: IDXGISurface = unsafe { self.swap.GetBuffer(0)? };
+            let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, ..Default::default() };
+            self.d2d_target = Some(unsafe { self.d2d.CreateBitmapFromDxgiSurface(&surf, Some(&props))? });
+        }
+        let fmt = &self.fonts.as_ref().unwrap().1;
+        let (padx, pady) = (14.0 * b.dpi, 7.0 * b.dpi);
+        let text: Vec<u16> = b.text.encode_utf16().collect();
+        let layout = unsafe { self.dwrite.CreateTextLayout(&text, fmt, w * 0.92 - 2.0 * padx, h * 0.45)? };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut m)? };
+        let (bw, bh) = (m.width + 2.0 * padx, (m.height + 2.0 * pady).min(h * 0.45));
+        let left = ((w - bw) / 2.0).round();
+        let top = (b.bottom - bh).max(4.0 * b.dpi).round();
+        let col = |r: u32, a: f32| D2D1_COLOR_F { r: ((r >> 16) & 255) as f32 / 255.0, g: ((r >> 8) & 255) as f32 / 255.0, b: (r & 255) as f32 / 255.0, a };
+        let rr = |dy: f32| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left, top: top + dy, right: left + bw, bottom: top + bh + dy }, radiusX: 14.0 * b.dpi, radiusY: 14.0 * b.dpi };
+        unsafe {
+            let d = &self.d2d;
+            d.SetTarget(&self.d2d_target.as_ref().unwrap().cast::<ID2D1Image>()?);
+            d.BeginDraw();
+            d.SetTransform(&Matrix3x2::identity());
+            d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);   // ClearType needs an opaque background
+            let props = D2D1_BRUSH_PROPERTIES { opacity: b.opacity, transform: Matrix3x2::identity() };
+            let shadow = d.CreateSolidColorBrush(&col(0x151326, 1.0), Some(&props))?;
+            let fill = d.CreateSolidColorBrush(&col(0xffffff, 1.0), Some(&props))?;
+            let ink = d.CreateSolidColorBrush(&col(0x3a2f3f, 1.0), Some(&props))?;
+            d.FillRoundedRectangle(&rr(3.0 * b.dpi), &shadow);
+            d.FillRoundedRectangle(&rr(0.0), &fill);
+            d.PushAxisAlignedClip(&D2D_RECT_F { left, top, right: left + bw, bottom: top + bh }, D2D1_ANTIALIAS_MODE_ALIASED);
+            d.DrawTextLayout(Vector2 { X: left + padx, Y: top + pady }, &layout, &ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            d.PopAxisAlignedClip();
+            d.EndDraw(None, None)?;
+            d.SetTarget(None);
         }
         Ok(())
     }

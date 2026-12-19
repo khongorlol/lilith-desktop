@@ -3,9 +3,11 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod audio;
 mod motion;
 mod pet;
 mod rig;
+mod talk;
 #[cfg(windows)]
 mod gfx;
 #[cfg(windows)]

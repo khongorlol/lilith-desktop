@@ -1,6 +1,25 @@
 //! pet.js behaviour on top of the rig: idle actions, clicks and hit areas, head pats, looking at you, outfit changes
 //! (tray and clock clothes) and the falling/landing poses. Life behaviours (life.js) replace `next_behavior` in Phase 3.
 use crate::rig::{self, Outfit, Rig, CASUAL, PAJAMAS, T_BODY, T_FACE};
+use crate::talk::{self, Said, Talk};
+use lilith_life::dialogue::{action_anim, Clock};
+use lilith_life::lines::Filter;
+use lilith_life::mood::{Poke, SULK_MS};
+use regex::Regex;
+use std::sync::OnceLock;
+
+const T_MOUTH: usize = 2;
+/// life.js PERIOD_LINES and period(): what time of day it is for her lines.
+fn period(h: u32) -> &'static str { if (5..11).contains(&h) { "morning" } else if h < 17 && h >= 11 { "day" } else if (17..22).contains(&h) { "evening" } else { "night" } }
+fn period_re(p: &str) -> Option<&'static Regex> {
+    static R: OnceLock<[Regex; 3]> = OnceLock::new();
+    let r = R.get_or_init(|| [Regex::new(r"(?i)\bmorning\b|woke|wake").unwrap(), Regex::new("(?i)evening|tonight|dinner|sunset").unwrap(), Regex::new("(?i)night|sleep|bed|dream|late").unwrap()]);
+    match p { "morning" => Some(&r[0]), "evening" => Some(&r[1]), "night" => Some(&r[2]), _ => None }
+}
+const IDLE_BIAS_MORNING: &[&str] = &["stand_casual_stretch", "stand_casual_small_yawn", "stand_casual_perk_yawn", "stand_casual_rub_eyes", "stand_casual_half_awake"];
+const IDLE_BIAS_EVENING: &[&str] = &["stand_casual_drowsy", "stand_casual_yawn", "stand_casual_rub_face"];
+const IDLE_BIAS_NIGHT: &[&str] = &["stand_pajamas_yawn", "stand_pajamas_drowsy_slump", "stand_pajamas_stretch"];
+
 
 /// Where the window and camera are this frame, to map screen pixels <-> skeleton world units.
 #[derive(Clone, Copy)]
@@ -52,13 +71,17 @@ pub struct Pet {
     pub clock_clothes: bool,
     pub adult: bool,          // the teasing hit areas never for minors (profile age < 18)
     rng: u64,
+    pub talk: Talk,
+    sulking: bool,
+    period: Option<&'static str>,
 }
 
 impl Pet {
-    pub fn new(seed: u64) -> Pet {
+    pub fn new(seed: u64, talk: Talk) -> Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
-            change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1 }
+            change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
+            talk, sulking: false, period: None }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -72,6 +95,44 @@ impl Pet {
         self.then = None;
         rig.idle();
         self.idle_timer = 20.0 + self.rand() * 25.0;
+    }
+
+    /// A spoken node's expression and action (dialogue.js runNode/doAction), plus her talking mouth.
+    fn apply(&mut self, rig: &mut Rig, said: Option<Said>) -> bool {
+        let Some(said) = said else { return false };
+        if rig.has("talk_happy_short") {
+            let _ = rig.ctl.animation_state.set_animation_by_name(T_MOUTH, "talk_happy_short", false);
+            rig.ctl.animation_state.add_empty_animation(T_MOUTH, 0.2, 0.0);
+        }
+        if !said.emo.is_empty() && !self.busy && !self.sulking && rig.face_free() && rig.has(&said.emo) {
+            let _ = rig.ctl.animation_state.set_animation_by_name(T_FACE, &said.emo, false);
+            rig.ctl.animation_state.add_empty_animation(T_FACE, 0.3, 0.0);
+        }
+        if let Some(a) = said.act {
+            if !self.busy && !self.dragging && !self.sulking {
+                let pj = std::ptr::eq(rig.outfit, &PAJAMAS);
+                if let Some(anim) = action_anim(a, pj, |n| rig.has(n)) { self.play(rig, &anim); }
+            }
+        }
+        true
+    }
+
+    fn say(&mut self, rig: &mut Rig, trig: &str) -> bool {
+        let s = self.talk.fire(trig, None, false);
+        self.apply(rig, s) || self.talk.say_line(Filter::Any)
+    }
+
+    /// Start-up greeting (life.js greet): the game's EnterGame / Weekend / Birthday nodes, else a greeting line.
+    pub fn greet(&mut self, rig: &mut Rig) {
+        let c = Clock::now();
+        if (6..9).contains(&c.hour) && self.talk.mem.str("morning") != c.date_key() {
+            let s = self.talk.fire("TimeMorning", None, false);
+            if self.apply(rig, s) { self.talk.mem.set_str("morning", c.date_key()); return; }
+        }
+        if [0, 6].contains(&c.weekday) && self.rand() < 0.4 { let s = self.talk.fire("Weekend", None, false); if self.apply(rig, s) { return; } }
+        let s = self.talk.fire(if self.talk.song.is_some() { "EnterGameListeningMusic" } else { "EnterGame" }, None, false);
+        if self.apply(rig, s) { return; }
+        if !self.talk.say_line(Filter::Ids(talk::GREET_IDS)) { self.talk.hello_clip(); }
     }
 
     pub fn play(&mut self, rig: &mut Rig, anim: &str) {
@@ -101,8 +162,10 @@ impl Pet {
         self.then = None;
         rig.ctl.animation_state.set_empty_animation(T_FACE, 0.2);
         let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, rig.outfit.idle, true);
-        // shortcut: no "I'm off to go change~" line yet (Phase 3 dialogue), so no 2.2 s wait before the snap
-        self.change_at = self.t;
+        let s = self.talk.fire("ChangeToPajamas", None, true);   // node 845001 "I'm off to go change~" (the game uses it both ways)
+        let said = s.is_some();
+        self.apply(rig, s);
+        self.change_at = self.t + if said { 2.2 } else { 0.0 };
     }
 
     fn finish_change(&mut self, rig: &mut Rig, quiet: bool) {
@@ -139,8 +202,16 @@ impl Pet {
 
     fn start_pat(&mut self, rig: &mut Rig) {
         if self.patting || self.down.as_ref().is_some_and(|d| d.patted) { return; }
+        if self.sulking {   // sulking: one rub counts once toward making up
+            if let Some(d) = self.down.as_mut() { d.patted = true; }
+            self.sulk_click(rig, true);
+            return;
+        }
+        self.talk.mood.pat(Clock::now().ms);
         self.patting = true;
         if let Some(d) = self.down.as_mut() { d.patted = true; }
+        let s = self.talk.fire("TouchHead", None, false);
+        if !self.apply(rig, s) && !self.talk.say_line(Filter::Ids(talk::HEADPAT_LINES)) { self.talk.say_line(Filter::Any); }
         let a = rig.outfit.rub_head;
         self.play(rig, a);
         rig.pat = rig.current(T_BODY).map(|(e, _)| e);
@@ -165,13 +236,26 @@ impl Pet {
                 if self.dragging { self.dragging = false; self.falling = true; return; }   // keeps the falling loop until landed()
                 if d.patted { return; }
                 if d.head > 0.0 { self.down = Some(d); self.start_pat(rig); self.down = None; self.stop_pat(rig); return; }   // a click on her head: one pat
+                if self.sulking { let head = d.head > 0.0 || ((d.y - v.y) as f64) < v.h * 0.35; self.sulk_click(rig, head); return; }
                 let area = self.hit_area(rig, v, d.x, d.y);
                 let dbl = self.t - self.last_click < 0.38;
                 self.last_click = self.t;
-                crate::log_line(&format!("click {area}{}", if dbl { " (double)" } else { "" }));
-                // shortcut: the game's per-area reactions (fire(area)) arrive with the dialogue tables in Phase 3
+                match self.talk.mood.poke(Clock::now().ms) {
+                    Poke::Sulk => { self.sulk(rig, SULK_MS, true); return; }
+                    Poke::Warn => {
+                        let a = if std::ptr::eq(rig.outfit, &CASUAL) { "stand_casual_fake_angry" } else { "stand_pajamas_tsundere" };
+                        self.play(rig, a);
+                        self.talk.say_line(Filter::Ids(talk::POKE_WARN));
+                        return;
+                    }
+                    Poke::Fine => {}
+                }
+                if dbl { let s = self.talk.fire("DoubleClick", None, false); if self.apply(rig, s) { return; } }
+                let s = self.talk.fire(area, None, false);
+                if self.apply(rig, s) { return; }
                 let a = self.pick(rig.outfit.actions);
                 self.play(rig, a);
+                self.say(rig, "TouchBody");
             }
             Input::Outfit(name) => { let o = rig::outfit(name); self.change_outfit(rig, o); }
         }
@@ -212,9 +296,14 @@ impl Pet {
                 let grab = d.grab;
                 self.stop_pat(rig);
                 if self.change_to.is_some() { self.finish_change(rig, true); }   // dragged mid-change: just swap the skin
+                if self.sulking { self.end_sulk(rig, false); }
+                self.talk.mood.drag(false, Clock::now().ms);
+                self.talk.stop();
                 self.dragging = true;
                 self.falling = false;
                 self.then = None;
+                let s = self.talk.fire("DragStart", None, true);
+                if let Some(s) = s { self.apply(rig, Some(Said { act: None, ..s })); }   // her falling pose stays
                 self.busy = true;
                 rig.ctl.animation_state.set_empty_animation(T_FACE, 0.1);
                 let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, rig.outfit.falling, true);
@@ -239,15 +328,82 @@ impl Pet {
             }
         }
 
+        let said = self.talk.tick(dt);
+        self.apply(rig, said);
+        if self.sulking && Clock::now().ms > self.talk.mood.sulk_until { self.end_sulk(rig, false); }
         self.look(rig, v, dt);
-        if !self.busy && !self.dragging && !self.falling && self.down.is_none() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
+        if !self.busy && !self.dragging && !self.falling && self.down.is_none() && !self.sulking && !self.talk.chain_on() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
         act
     }
 
-    /// shortcut: random action from the outfit's set; life.js nextBehavior (walks, sofa, snack, sleep...) is Phase 3.
+    /// life.js nextBehavior, standing part: an action from her outfit (with the time-of-day bias), now and then one her
+    /// mood picks, and the game's idle chatter. shortcut: walks, chair/sofa, snack and sleep come with Phase 4 (window moves).
     fn next_behavior(&mut self, rig: &mut Rig) {
-        let a = self.pick(rig.outfit.actions);
+        let c = Clock::now();
+        let p = period(c.hour);
+        let casual = std::ptr::eq(rig.outfit, &CASUAL);
+        let bias: &[&str] = match p { "morning" => IDLE_BIAS_MORNING, "evening" => IDLE_BIAS_EVENING, "night" => IDLE_BIAS_NIGHT, _ => &[] };
+        let mut pool: Vec<&str> = rig.outfit.actions.to_vec();
+        pool.extend(bias.iter().copied().filter(|a| rig.has(a) && (a.contains("pajamas") != casual)));
+        let r = self.rand();
+        let a = match self.talk.mood.pool(c.ms, casual, r) { Some(m) => self.pick(m), None => self.pick(&pool) };
         self.play(rig, a);
+        if self.rand() < 0.35 * self.talk.rate() {
+            let s = self.talk.fire("Idle", None, false);
+            if !self.apply(rig, s) && !period_re(p).is_some_and(|re| self.talk.say_line(Filter::En(re))) { self.talk.say_line(Filter::Any); }
+        }
+    }
+
+    /// life.js checkClock: when the time of day changes she remarks on it (the game's TimeNight / late-night nodes first).
+    pub fn check_period(&mut self, rig: &mut Rig, hour: u32) {
+        let p = period(hour);
+        let changed = self.period.is_some_and(|q| q != p);
+        self.period = Some(p);
+        if !changed || p == "morning" || self.busy || self.dragging || self.sulking { return; }
+        let trig = if p == "night" { Some(if hour < 5 { "TimeLateNight" } else { "TimeNight" }) } else { None };
+        let s = trig.and_then(|t| self.talk.fire(t, None, false));
+        if !self.apply(rig, s) { if let Some(re) = period_re(p) { self.talk.say_line(Filter::En(re)); } }
+    }
+
+    /// alive.js sulk: her back to you (casual) or a pout (pajamas) for ms; three pats make up.
+    fn sulk(&mut self, rig: &mut Rig, ms: i64, poke: bool) {
+        if self.dragging { return; }
+        self.talk.stop();
+        self.sulking = true;
+        self.busy = true;
+        self.then = None;
+        let now = Clock::now().ms;
+        self.talk.mood.start_sulk(ms, poke, now);
+        self.talk.mem.remember("sulk", now);
+        let st = &mut rig.ctl.animation_state;
+        st.set_empty_animation(T_FACE, 0.2);
+        if std::ptr::eq(rig.outfit, &CASUAL) {
+            let _ = st.set_animation_by_name(T_BODY, "stand_casual_back_prepare", false);
+            let _ = st.add_animation_by_name(T_BODY, "stand_casual_back", true, 0.0);
+        } else {
+            let _ = st.set_animation_by_name(T_BODY, "stand_pajamas_tsundere", false);
+            let _ = st.add_animation_by_name(T_BODY, PAJAMAS.idle, true, 0.0);
+            let _ = st.add_animation_by_name(T_FACE, "emoji_wronged_1", true, 2.3);
+        }
+        if !self.talk.say_line(Filter::Ids(talk::HMPH)) { let t = self.talk.tr("mood.hmph"); self.talk.show(&t, 3000.0); }
+    }
+
+    fn sulk_click(&mut self, rig: &mut Rig, head: bool) {
+        if self.talk.mood.sulk_click(head, Clock::now().ms) { return self.end_sulk(rig, true); }
+        let t = self.talk.tr("mood.hmph");
+        self.talk.show(&t, 2000.0);
+    }
+
+    fn end_sulk(&mut self, rig: &mut Rig, forgiven: bool) {
+        if !self.sulking { return; }
+        self.sulking = false;
+        self.talk.mood.end_sulk(forgiven, Clock::now().ms);
+        rig.ctl.animation_state.set_empty_animation(T_FACE, 0.2);
+        if !forgiven { return self.idle(rig); }
+        let a = if std::ptr::eq(rig.outfit, &CASUAL) { "stand_casual_shy_giggle" } else { "stand_pajamas_rub_head" };
+        self.play(rig, a);
+        if !self.talk.say_line(Filter::Ids(talk::MAKE_UP)) { let t = self.talk.tr("mood.forgive"); self.talk.show(&t, 4000.0); }
+        self.look_at_you(2.5);
     }
 
     fn look(&mut self, rig: &mut Rig, v: &View, dt: f64) {
@@ -295,7 +451,7 @@ mod tests {
 
     #[test]
     fn rand_stays_in_unit_range() {
-        let mut p = Pet::new(42);
+        let mut p = Pet::new(42, Talk::load(std::path::Path::new("/nonexistent"), None, "en", 1));
         for _ in 0..1000 { let r = p.rand(); assert!((0.0..1.0).contains(&r)); }
     }
 
@@ -305,7 +461,7 @@ mod tests {
     fn real_pet() {
         let rip = std::path::PathBuf::from(std::env::var("LILITH_RIP").expect("LILITH_RIP"));
         let mut rig = Rig::load(&rip, 1.0 / 16.0).unwrap();
-        let mut pet = Pet::new(7);
+        let mut pet = Pet::new(7, Talk::load(&rip, None, "en", 7));
         let (w, h) = (600.0, 800.0);
         let (zoom, cx, cy) = rig.camera(w, h);
         let v = View { x: 0, y: 0, w, h, zoom, cx, cy, dpi: 1.0 };

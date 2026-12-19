@@ -296,6 +296,9 @@ impl Rig {
         }
     }
 
+    /// No pose with its own eyes on the body track: an emoji face may go on top (pet.js faceFree).
+    pub fn face_free(&self) -> bool { self.current(T_BODY).is_none_or(|(_, n)| !self.own_eyes.contains(&n)) }
+
     /// A one-shot entry that has played to its end (pet.js listener.complete).
     pub fn finished(&self, entry: usize) -> bool {
         let e = entry as *mut spTrackEntry;

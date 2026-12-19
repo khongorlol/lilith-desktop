@@ -279,10 +279,16 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
     let mut frames = 0u32;
     let mut stat_t = Instant::now();
     let mut worst = 0f64;
-    let mut pet = pet::Pet::new(t0.elapsed().as_nanos() as u64 ^ std::process::id() as u64);
+    let seed = t0.elapsed().as_nanos() as u64 ^ std::process::id() as u64;
+    let data_dir = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("LilithRust"));
+    let talk = crate::talk::Talk::load(&rip_dir(), data_dir.as_deref(), "en", seed);
+    log(&format!("dialogue: {} lines", talk.lines.by_id.len()));
+    let mut pet = pet::Pet::new(seed, talk);
     pet.check_clock(&mut rig, local_hour());   // at start: just wear the clock's clothes
+    pet.check_period(&mut rig, local_hour());
     let o = rig.outfit;
     pet.play(&mut rig, o.greet);
+    pet.greet(&mut rig);
     let mut clock_t = Instant::now();
     while !s.quit.load(SeqCst) {
         let now = Instant::now();
@@ -296,7 +302,7 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
         let mut cur = POINT::default();
         unsafe { let _ = GetCursorPos(&mut cur); }
 
-        if clock_t.elapsed().as_secs() >= 30 { clock_t = Instant::now(); pet.check_clock(&mut rig, local_hour()); pet.pillow_expired(&mut rig); }
+        if clock_t.elapsed().as_secs() >= 30 { clock_t = Instant::now(); pet.check_clock(&mut rig, local_hour()); pet.check_period(&mut rig, local_hour()); pet.pillow_expired(&mut rig); }
         let inputs: Vec<pet::Input> = std::mem::take(&mut *s.input.lock().unwrap());
         for ev in inputs {
             let was = pet.dragging;
@@ -370,6 +376,12 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
         }
 
         gfx.draw(&rs, (zoom, cx, cy), false).map_err(|e| format!("draw: {e}"))?;
+        if let Some((text, opacity)) = pet.talk.bubble() {
+            // bottom edge 10 px above the top of her hair (pet.js layoutUi)
+            let top = rs.iter().flat_map(|r| r.vertices.iter()).map(|v| v[1]).fold(f32::MIN, f32::max) as f64;
+            let bottom = (h as f64 / 2.0 - (top - cy) / zoom - 10.0 * dpi) as f32;
+            if let Err(e) = gfx.bubble(&crate::gfx::Bubble { text, bottom, opacity, dpi: dpi as f32 }) { log(&format!("bubble: {e}")); }
+        }
         gfx.present().map_err(|e| format!("present: {e}"))?;
 
         frames += 1;
