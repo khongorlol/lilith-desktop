@@ -61,6 +61,7 @@ fn shared() -> &'static Arc<Shared> { SHARED.get().unwrap() }
 
 thread_local! {
     static PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WHEEL: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };   // wheel delta not yet a whole notch (touchpads)
 }
 
 pub fn fatal(msg: &str) {
@@ -313,6 +314,57 @@ fn open_chat(hwnd: HWND, initial: &str) {
 }
 fn s_input(ev: &'static str) { shared().input.lock().unwrap().push(pet::Input::Sys(ev)); }
 
+const SIZE_TIMER: usize = 7;
+
+/// Wheel over her (pet.js has none; asked for in 2.0): volume in 5 % steps, or Ctrl: the next / previous size.
+fn wheel(hwnd: HWND, notches: i32, ctrl: bool) {
+    use lilith_core::settings::SIZES;
+    let set = crate::menu::get();
+    let lang = crate::menu::str_of(&set, "lang");
+    let t = |k: &str| lilith_life::i18n::t(&lang, k, &[]);
+    let (label, frac) = if ctrl {
+        let cur = SIZES.iter().position(|(k, _)| *k == crate::menu::str_of(&set, "size")).unwrap_or(1) as i32;
+        let i = (cur + notches).clamp(0, SIZES.len() as i32 - 1) as usize;
+        if i as i32 != cur {
+            crate::menu::set_value("size", SIZES[i].0.into());
+            unsafe { SetTimer(Some(hwnd), SIZE_TIMER, 350, None); }   // the reload waits until you stop scrolling
+        }
+        (format!("{}: {}", t("m.size"), t(&format!("size.{}", SIZES[i].0))), (i + 1) as f32 / SIZES.len() as f32)
+    } else {
+        let v = (volume_of(&set) as i32 + 5 * notches).clamp(0, 100);
+        crate::menu::set_value("volume", v.into());
+        (if v == 0 { format!("{}: {}", t("m.voice"), t("v.off")) } else { format!("{} {v}%", t("m.voice")) }, v as f32 / 100.0)
+    };
+    let mut r = RECT::default();
+    unsafe { let _ = GetWindowRect(hwnd, &mut r); }
+    let dpi = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
+    let s = shared();
+    let y = (r.top + s.head_y.load(SeqCst) - (10.0 * dpi) as i32).max(r.top + (40.0 * dpi) as i32).min(crate::bar::BAR_TOP.load(SeqCst));
+    crate::level::show((r.left + r.right) / 2, y, dpi, &label, frac);
+}
+
+/// Settings "volume" 0..100 (100 when missing).
+fn volume_of(set: &lilith_core::settings::Settings) -> u32 { set.get("volume").and_then(|v| v.as_f64()).unwrap_or(100.0).clamp(0.0, 100.0) as u32 }
+
+/// A new size from the wheel: the window resizes around her feet (bottom centre stays), then she reloads at that size.
+fn resize_kept(hwnd: HWND) {
+    let s = shared();
+    let set = crate::menu::get();
+    let (b, work, _) = initial_bounds(&set);
+    let mut r = RECT::default();
+    unsafe { let _ = GetWindowRect(hwnd, &mut r); }
+    let (w, h) = (b.right - b.left, b.bottom - b.top);
+    if (w, h) == (r.right - r.left, r.bottom - r.top) { return; }
+    let x = ((r.left + r.right) / 2 - w / 2).clamp(work.left - w / 2, work.right - w / 2);
+    let y = (r.bottom - h).max(work.top);
+    *s.work_area.lock().unwrap() = work;
+    unsafe { let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE); }
+    s.win_x.store(x, SeqCst);
+    s.win_y.store(y, SeqCst);
+    log(&format!("size {} -> {w}x{h} at {x},{y}", crate::menu::str_of(&set, "size")));
+    s.reload.store(true, SeqCst);
+}
+
 fn set_click_through(hwnd: HWND, through: bool) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -358,6 +410,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_TALK => { open_chat(hwnd, ""); LRESULT(0) }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_CLAUDE => { open_chat(hwnd, "/cc "); LRESULT(0) }
+        WM_MOUSEWHEEL => {   // over her: the wheel sets her voice volume, Ctrl + wheel her size; a pill above her head shows it
+            let acc = WHEEL.get() + (wp.0 >> 16) as u16 as i16 as i32;
+            let notches = acc / 120;
+            WHEEL.set(acc % 120);
+            if notches != 0 && !s.tucked.load(SeqCst) { wheel(hwnd, notches, wp.0 & 0x0008 != 0); }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == SIZE_TIMER => { unsafe { let _ = KillTimer(Some(hwnd), SIZE_TIMER); } resize_kept(hwnd); LRESULT(0) }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_TUCK => { s.input.lock().unwrap().push(pet::Input::Sys("tuck")); LRESULT(0) }
         WM_APP_HOVER => { if !PRESSED.get() { set_click_through(hwnd, wp.0 == 0); } LRESULT(0) }
         WM_APP_CARD => {   // the first-run card: show the one the render thread asked for, or close it
@@ -701,6 +761,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         pet.clock_clothes = flag(set, "clockClothes");
         pet.listen = flag(set, "listen");
         pet.talk.voice = lilith_core::settings::effective_voice(set).to_owned();
+        pet.talk.audio.volume = volume_of(set) as f32 / 100.0;
         pet.talk.chatter = str_of(set, "chatter");
         let profile = set.get("profile").and_then(lilith_core::profile::clean);   // her name for you; minors never get the teasing
         pet.talk.name = profile.as_ref().map(|p| p.name.clone());

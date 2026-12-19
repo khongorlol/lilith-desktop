@@ -31,6 +31,8 @@ mod music;
 #[cfg(windows)]
 mod bar;
 #[cfg(windows)]
+mod level;
+#[cfg(windows)]
 mod panel;
 
 fn main() {

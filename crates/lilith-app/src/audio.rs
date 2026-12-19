@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub struct Audio { speech_until: Option<Instant>, pub enabled: bool }
+pub struct Audio { speech_until: Option<Instant>, pub enabled: bool, pub volume: f32, buf: Option<Vec<u8>> }   // buf: the scaled clip PlaySound reads while it plays
 
 /// Length of a PCM WAV from its header (data bytes / byte rate).
 pub fn wav_secs(bytes: &[u8]) -> Option<f64> {
@@ -20,8 +20,31 @@ pub fn wav_secs(bytes: &[u8]) -> Option<f64> {
     None
 }
 
+/// A copy of a 16-bit PCM WAV with its samples scaled by vol (0..1). None for any other format.
+pub fn scale_pcm16(bytes: &[u8], vol: f32) -> Option<Vec<u8>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" { return None; }
+    let (mut i, mut pcm16) = (12usize, false);
+    while i + 8 <= bytes.len() {
+        let id = &bytes[i..i + 4];
+        let n = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().ok()?) as usize;
+        if id == b"fmt " && i + 24 <= bytes.len() { pcm16 = bytes[i + 8..i + 10] == [1, 0] && bytes[i + 22..i + 24] == [16, 0]; }
+        if id == b"data" {
+            if !pcm16 { return None; }
+            let mut out = bytes.to_vec();
+            let end = (i + 8 + n).min(out.len());
+            for c in out[i + 8..end].chunks_exact_mut(2) {
+                let v = (i16::from_le_bytes([c[0], c[1]]) as f32 * vol).round().clamp(-32768.0, 32767.0) as i16;
+                c.copy_from_slice(&v.to_le_bytes());
+            }
+            return Some(out);
+        }
+        i += 8 + n + (n & 1);
+    }
+    None
+}
+
 impl Audio {
-    pub fn new() -> Audio { Audio { speech_until: None, enabled: true } }
+    pub fn new() -> Audio { Audio { speech_until: None, enabled: true, volume: 1.0, buf: None } }
 
     pub fn speaking(&self) -> bool { self.speech_until.is_some_and(|t| Instant::now() < t) }
 
@@ -30,7 +53,14 @@ impl Audio {
         if !self.enabled || (!speech && self.speaking()) { return None; }
         let bytes = std::fs::read(path).ok()?;
         let secs = wav_secs(&bytes).unwrap_or(0.0);
-        if !play_file(path) { return None; }
+        let vol = self.volume.clamp(0.0, 1.0);
+        if vol <= 0.0 { stop_all(); }   // muted: no sound, but her mouth and timing still follow the line
+        else if vol >= 1.0 { if !play_file(path) { return None; } }
+        else {
+            let Some(b) = scale_pcm16(&bytes, vol) else { return play_file(path).then_some(secs) };   // shortcut: non-16-bit clips play at full volume
+            if !play_mem(&b) { return None; }
+            self.buf = Some(b);   // the previous buffer is freed only after PlaySound moved to this one
+        }
         self.speech_until = speech.then(|| Instant::now() + Duration::from_secs_f64(secs));
         Some(secs)
     }
@@ -44,6 +74,13 @@ fn play_file(path: &Path) -> bool {
     let w: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
     unsafe { PlaySoundW(windows::core::PCWSTR(w.as_ptr()), None, SND_ASYNC | SND_FILENAME | SND_NODEFAULT).as_bool() }
 }
+#[cfg(windows)]
+fn play_mem(b: &[u8]) -> bool {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    unsafe { PlaySoundW(windows::core::PCWSTR(b.as_ptr().cast()), None, SND_ASYNC | SND_MEMORY | SND_NODEFAULT).as_bool() }
+}
+#[cfg(not(windows))]
+fn play_mem(_: &[u8]) -> bool { true }
 #[cfg(windows)]
 fn stop_all() { unsafe { let _ = windows::Win32::Media::Audio::PlaySoundW(None, None, windows::Win32::Media::Audio::SND_ASYNC); } }
 #[cfg(not(windows))]
@@ -59,5 +96,10 @@ mod tests {
         w.extend((32000u32).to_le_bytes());   // 32000 bytes at 32000 B/s
         assert_eq!(super::wav_secs(&w), Some(1.0));
         assert_eq!(super::wav_secs(b"nope"), None);
+        let mut p = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x04\0\0\0".to_vec();
+        p.extend(1000i16.to_le_bytes()); p.extend((-2000i16).to_le_bytes());
+        let q = super::scale_pcm16(&p, 0.5).unwrap();
+        assert_eq!(&q[q.len() - 4..], [500i16.to_le_bytes(), (-1000i16).to_le_bytes()].concat());
+        assert_eq!(super::scale_pcm16(b"nope", 0.5), None);
     }
 }

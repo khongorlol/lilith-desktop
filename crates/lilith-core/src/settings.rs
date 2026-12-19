@@ -26,7 +26,7 @@ pub fn defaults() -> Settings {
     let Value::Object(m) = json!({ "aiSpeech": false, "aiSpeechDevice": "auto", "aiVoiceEn": 0, "aiVoiceZh": 43, "aiSpeechSpeed": 1,
         "display": "primary", "size": "small", "alwaysOnTop": true, "pos": null, "voice": "jp", "dayCycle": true, "profile": null,
         "lang": null, "listen": false, "quality": "auto", "appAware": true, "chatter": "normal", "clockClothes": true,
-        "hideFullscreen": true, "claudeHook": true, "since": 0 }) else { unreachable!() };
+        "hideFullscreen": true, "claudeHook": true, "since": 0, "volume": 100 }) else { unreachable!() };
     m
 }
 

@@ -14,11 +14,11 @@ pub const ACTIONS: [&str; 5] = ["claude", "chatgpt", "music-prev", "music-toggle
 pub static BAR_TOP: AtomicI32 = AtomicI32::new(i32::MAX);
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const BG: COLORREF = COLORREF(0x1f1618);       // rgba(24,22,31,.9): the .9 is the window alpha
+pub const BG: COLORREF = COLORREF(0x1f1618);       // rgba(24,22,31,.9): the .9 is the window alpha
 const HOVER: COLORREF = COLORREF(0x322a2c);    // #ffffff16 over the background
-const EDGE: COLORREF = COLORREF(0x45373b);     // #3b3745
-const DIVIDER: COLORREF = COLORREF(0x4f4349);  // #49434f
-const INK: COLORREF = COLORREF(0xebe0e4);      // #e4e0eb
+pub const EDGE: COLORREF = COLORREF(0x45373b);     // #3b3745
+pub const DIVIDER: COLORREF = COLORREF(0x4f4349);  // #49434f
+pub const INK: COLORREF = COLORREF(0xebe0e4);      // #e4e0eb
 const INK_HOT: COLORREF = COLORREF(0xffffff);
 
 struct Ui { buttons: Vec<RECT>, divider: RECT, font: HFONT, dpi: f64 }
