@@ -185,6 +185,7 @@ fn menu_at(hwnd: HWND) {
         Pick::None => {}
         Pick::Quit => unsafe { let _ = DestroyWindow(hwnd); },
         Pick::Tuck => s.input.lock().unwrap().push(pet::Input::Sys("tuck")),
+        Pick::Demo(k) => s.input.lock().unwrap().push(pet::Input::Sys(k)),
         Pick::Setup => s.input.lock().unwrap().push(pet::Input::Sys("setup")),
         Pick::Talk => open_chat(hwnd, ""),
         Pick::StopClaude => s.stop_drive.store(true, SeqCst),
@@ -530,7 +531,7 @@ pub fn run() -> std::result::Result<(), String> {
     log(&format!("start {}x{} at {},{} scale {scale}", w, h, bounds.left, bounds.top));
     crate::menu::add_tray(hwnd);
     if let Some(t) = arg("--chat") { s.chat_in.lock().unwrap().push(t); }   // test aid: one chat line at start, as if typed
-    match arg("--act").as_deref() { Some("chair") => s.input.lock().unwrap().push(pet::Input::Sys("act-chair")), Some("sleep") => s.input.lock().unwrap().push(pet::Input::Sys("act-sleep")), Some("lie") => s.input.lock().unwrap().push(pet::Input::Sys("act-lie")), Some("sit") => s.input.lock().unwrap().push(pet::Input::Sys("act-sit")),  _ => {} }   // test aid
+    match arg("--act").as_deref() { Some("chair") => s.input.lock().unwrap().push(pet::Input::Sys("act-chair")), Some("sleep") => s.input.lock().unwrap().push(pet::Input::Sys("act-sleep")), Some("lie") => s.input.lock().unwrap().push(pet::Input::Sys("act-lie")), Some("sit") => s.input.lock().unwrap().push(pet::Input::Sys("act-sit")), Some("tour") => s.input.lock().unwrap().push(pet::Input::Sys("demo-tour")), Some("reel") => s.input.lock().unwrap().push(pet::Input::Sys("demo-reel")),  _ => {} }   // test aid
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
         if RegisterHotKey(Some(hwnd), HOTKEY_TUCK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C' as u32).is_err() { log("Ctrl+Alt+C is taken by another app"); }
@@ -795,6 +796,8 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             }
             if matches!(ev, pet::Input::Up) && std::mem::take(&mut skip_up) { continue; }
             if matches!(ev, pet::Input::Sys("tuck")) { want_tuck = Some((!pet.tucked, false)); continue; }
+            if let pet::Input::Sys(k) = ev { if let Some(kind) = k.strip_prefix("demo-") { if kind == "stop" { pet.demo_stop(&mut rig) } else { pet.demo_start(&mut rig, kind == "reel") } continue; } }
+            if pet.demo_on() && matches!(ev, pet::Input::Down(..)) { pet.demo_stop(&mut rig); continue; }   // a click on her ends the demo
             if matches!(ev, pet::Input::Sys("setup")) { if pet.tucked { want_tuck = Some((false, false)); } else { start_setup(&mut pet, &mut rig, &set); } continue; }
             if matches!(ev, pet::Input::Sys("chat-open")) { if pet.tucked { want_tuck = Some((false, false)); } else { pet.call_lilith(&mut rig); } continue; }
             if pet.tucked || tuck_anim.is_some() {
@@ -1033,6 +1036,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             }
         }
 
+        if let Some(on) = pet.tuck_req.take() { want_tuck = Some((on, false)); }
         if act_tuck_at.is_some_and(|t: Instant| t.elapsed().as_secs() >= 4) { act_tuck_at = None; want_tuck = Some((!pet.tucked, false)); }   // test aid: --act tuck, 4 s in
         if let Some((on, auto)) = want_tuck.take() {
             if !auto && !on && auto_tucked { auto_tucked = false; full_dismissed = true; }   // you woke her during a fullscreen: stays out until it ends

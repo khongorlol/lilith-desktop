@@ -74,7 +74,7 @@ fn post_event(port: u16, mut ev: Value) -> Result<Option<String>, String> {
     l.set_nonblocking(true).map_err(|e| e.to_string())?;
     let until = std::time::Instant::now() + Duration::from_secs(120);
     while std::time::Instant::now() < until {
-        if let Ok((mut c, _)) = l.accept() {
+        if let Ok((c, _)) = l.accept() {
             let _ = c.set_nonblocking(false);
             let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
             let mut a = String::new();

@@ -334,6 +334,7 @@ impl Rig {
         }
     }
 
+    pub fn duration(&self, anim: &str) -> f32 { self.find_anim(anim).map_or(0.0, |a| unsafe { (*a).duration }) }
     pub fn has(&self, anim: &str) -> bool { self.data.animations().any(|a| a.name() == anim) }
 
     pub fn idle(&mut self) {

@@ -36,6 +36,8 @@ pub enum Input { Down(i32, i32), Up, Outfit(&'static str), Sys(&'static str), Ca
 
 #[path = "opening.rs"]
 pub mod opening;
+#[path = "demo.rs"]
+pub mod demo;
 
 /// What the window side has to do after a tick.
 #[derive(Debug, PartialEq)]
@@ -150,6 +152,8 @@ pub struct Pet {
     /// Languages she has lines for (tag, name), for setup's language step; the pick comes back in lang_out.
     pub langs: Vec<(String, String)>,
     pub lang_out: Option<String>,
+    pub demo: Option<demo::Demo>,
+    pub tuck_req: Option<bool>,   // the demo hides / brings her back (win.rs runs the tuck)
     music_talk_at: f64,
     last_song: String,
 }
@@ -166,7 +170,7 @@ impl Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None, props_q: vec![], snack_day: String::new(), birthday: None, since_ms: 0, milestone_at: 20.0, music_on: false, listen: false, bar_open: false, claude_reply: String::new(), menu_after_call: false, langs: vec![], lang_out: None, music_talk_at: -1e9, last_song: String::new() }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None, props_q: vec![], snack_day: String::new(), birthday: None, since_ms: 0, milestone_at: 20.0, music_on: false, listen: false, bar_open: false, claude_reply: String::new(), menu_after_call: false, langs: vec![], lang_out: None, demo: None, tuck_req: None, music_talk_at: -1e9, last_song: String::new() }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -725,8 +729,9 @@ impl Pet {
             if let Some((e, _)) = self.then.as_ref().filter(|t| matches!(t.1, Then::Sway)).map(|t| (t.0, ())) { rig.rewind(e, if std::ptr::eq(rig.outfit, &CASUAL) { 0.47 } else { 0.0 }); }
         }
         self.activity_tick(rig);
+        if self.demo.is_some() { self.demo_tick(rig); }
         if self.menu_after_call && !self.talk.chain_on() && !self.talk.audio.speaking() { self.menu_after_call = false; self.talk.talk_menu(0); }
-        if !self.busy && !self.bar_open && !self.dragging && !self.falling && self.down.is_none() && !self.sulking && !self.dozing && !self.talk.chain_on() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
+        if !self.busy && self.demo.is_none() && !self.bar_open && !self.dragging && !self.falling && self.down.is_none() && !self.sulking && !self.dozing && !self.talk.chain_on() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
         act
     }
 
@@ -1523,5 +1528,43 @@ mod tests {
         assert_eq!(pet.bubble_click(&mut rig, None), None);
         step(&mut pet, &mut rig, 2, (0, 0));
         assert_eq!(pet.talk.bubble().unwrap().0, "Claude said hi");
+    }
+
+    /// LILITH_RIP=<rip folder> cargo test -p lilith-app real_demo -- --ignored
+    #[test]
+    #[ignore]
+    fn real_demo() {
+        let rip = std::path::PathBuf::from(std::env::var("LILITH_RIP").expect("LILITH_RIP"));
+        let mut rig = Rig::load(&rip, 1.0 / 16.0).unwrap();
+        let mut pet = Pet::new(7, Talk::load(&rip, None, "en", 7));
+        let (w, h) = (600.0, 800.0);
+        let (zoom, cx, cy) = rig.camera(w, h);
+        let v = View { x: 0, y: 0, w, h, zoom, cx, cy, dpi: 1.0 };
+        pet.check_clock(&mut rig, 12);
+        pet.demo_start(&mut rig, false);
+        let (mut tucks, mut caps) = (vec![], 0);
+        for _ in 0..(120 * 30) {
+            rig.update(1.0 / 30.0);
+            pet.tick(&mut rig, &v, (0, 0), 1.0 / 30.0);
+            if let Some(t) = pet.tuck_req.take() { tucks.push(t); pet.tuck_start(&mut rig, t); pet.tuck_done(&mut rig, t, false); }
+            if pet.talk.bubble().is_some_and(|b| b.0.starts_with("Lilith, a little")) { caps += 1; }
+            if !pet.demo_on() { break; }
+        }
+        assert!(!pet.demo_on(), "tour should end within 2 min");
+        assert_eq!(tucks, [true, false]);
+        assert!(caps > 0);
+        assert_eq!(rig.outfit.name, "casual");
+        // reel: framed props poses, the skins swap per animation; a click-equivalent stop restores her
+        pet.demo_start(&mut rig, true);
+        let mut framed = false;
+        for _ in 0..(200 * 30) {
+            rig.update(1.0 / 30.0);
+            pet.tick(&mut rig, &v, (0, 0), 1.0 / 30.0);
+            if rig.frame.is_some() { framed = true; }
+            if framed && !rig.props.is_empty() { break; }
+        }
+        assert!(framed, "some reel pose needs a wider frame");
+        pet.demo_stop(&mut rig);
+        assert!(!pet.demo_on() && rig.frame.is_none() && rig.props.is_empty());
     }
 }
