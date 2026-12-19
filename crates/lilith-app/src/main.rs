@@ -25,6 +25,10 @@ mod cardbox;
 mod setup;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod music;
+#[cfg(windows)]
+mod bar;
 
 fn main() {
     #[cfg(windows)]

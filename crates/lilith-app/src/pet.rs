@@ -41,11 +41,15 @@ pub mod opening;
 #[derive(Debug, PartialEq)]
 pub enum Act { None, StartDrag { grab: (i32, i32) } }
 
-enum Then { Idle, Changed, WalkEnd(i32), EndChair, Snap, WokeUp, SatUp, LieUp, Prop }
+enum Then { Idle, Changed, WalkEnd(i32), EndChair, Snap, WokeUp, SatUp, LieUp, Prop, SitDown, Sway }
+
+/// Spotify's now playing (music.rs fills it on Windows).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Song { pub playing: bool, pub title: String, pub artist: String }
 
 /// life.js activity: her chair (sofa) and her bed, each framed in a resized window.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Activity { Chair, Sleep, Waking, Sit, Lie, Standing }
+pub enum Activity { Chair, Sleep, Waking, Sit, Lie, Standing, Music }
 const SOFA: &[&str] = &["stand_casual_to_sofa", "sit_casual_sofa_idle", "sit_casual_sofa_doubt", "sit_casual_get_off_sofa"];
 // The bed poses rest above the standing toe line: the frame is cut at the bed's bottom so it sits on the floor.
 const SLEEP: &[&str] = &["sleep_pajamas_lie_down", "sleep_pajamas_idle", "sleep_pajamas_mumble", "sleep_pajamas_rub_eyes", "sleep_pajamas_snap",
@@ -134,7 +138,15 @@ pub struct Pet {
     pub birthday: Option<String>,
     pub since_ms: i64,
     milestone_at: f64,
+    /// Spotify (music.rs): playing now, and Listen along (comments on your songs in her own lines).
+    pub music_on: bool,
+    pub listen: bool,
+    music_talk_at: f64,
+    last_song: String,
 }
+
+const SONG_LINES: &[i64] = &[2051330, 2051331, 2051332];            // "Now playing “{song}”~"
+const MUSIC_START: &[i64] = &[2051295, 2051296, 2051333, 2051294];  // "Oh my, you're listening to someone else's songs~"
 
 const MILESTONES: &[i64] = &[7, 30, 50, 100, 200, 300, 500, 730, 1000];
 
@@ -145,7 +157,7 @@ impl Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None, props_q: vec![], snack_day: String::new(), birthday: None, since_ms: 0, milestone_at: 20.0 }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None, props_q: vec![], snack_day: String::new(), birthday: None, since_ms: 0, milestone_at: 20.0, music_on: false, listen: false, music_talk_at: -1e9, last_song: String::new() }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -158,7 +170,7 @@ impl Pet {
         self.busy = false;
         self.then = None;
         rig.idle();
-        self.idle_timer = 20.0 + self.rand() * 25.0;
+        self.idle_timer = if self.music_on { 1.5 + self.rand() * 2.0 } else { 20.0 + self.rand() * 25.0 };   // back to swaying soon while Spotify plays
     }
 
     /// A spoken node's expression and action (dialogue.js runNode/doAction), plus her talking mouth.
@@ -327,7 +339,7 @@ impl Pet {
                         if !self.apply(rig, s.map(|s| Said { act: None, ..s })) { self.talk.say_line(Filter::Any); }
                         return;
                     }
-                    None => {}
+                    None | Some(Activity::Music) => {}
                 }
                 if d.head > 0.0 { self.down = Some(d); self.start_pat(rig); self.down = None; self.stop_pat(rig); return; }   // a click on her head: one pat
                 if self.dozing { let a = self.away_since.map_or(0, |a| Clock::now().ms - a); self.back(rig, a.max(0)); return; }
@@ -358,21 +370,28 @@ impl Pet {
     }
 
     /// The drag ended in the air: falling loop (pet.js onPerchLost/dragEnd); on the floor already: nothing to do.
-    pub fn fall_start(&mut self, rig: &mut Rig, in_air: bool) {
+    /// perched: dropped straight onto a window's title bar (no fall).
+    pub fn fall_start(&mut self, rig: &mut Rig, in_air: bool, perched: bool) {
         if in_air && rig.has(rig.outfit.falling) {
             rig.ctl.animation_state.set_empty_animation(T_FACE, 0.1);
             let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, rig.outfit.falling, true);
             self.busy = true;
             self.falling = true;
         } else {
-            self.landed(rig);
+            self.landed(rig, perched);
         }
     }
 
-    pub fn landed(&mut self, rig: &mut Rig) {
+    /// pet.js onLanded: on a window she sits (pajamas: lies) on its edge right after landing.
+    pub fn landed(&mut self, rig: &mut Rig, perched: bool) {
         self.falling = false;
+        self.perched = perched;
         let falled = rig.outfit.falled;
-        if rig.has(falled) { self.play(rig, falled); } else { self.idle(rig); }
+        match rig.play(falled, false) {
+            Some(e) => { self.busy = true; self.then = Some((e, if perched { Then::SitDown } else { Then::Idle })); }
+            None if perched => self.sit_or_lie(rig),
+            None => self.idle(rig),
+        }
     }
 
     /// pet.js onClaudeEvent: a Claude Code hook event (already slimmed by the receiver).
@@ -607,6 +626,8 @@ impl Pet {
                         Then::Snap => match rig.play("sleep_pajamas_snap", false) { Some(e) => self.then = Some((e, Then::WokeUp)), None => self.woke_up(rig) },
                         Then::WokeUp => self.woke_up(rig),
                         Then::Prop => self.prop_next(rig),
+                        Then::SitDown => self.sit_or_lie(rig),
+                        Then::Sway => if self.activity == Some(Activity::Music) { if self.music_on { self.sway(rig) } else { self.activity = None; self.idle(rig); } },
                         Then::SatUp => { self.end_activity(rig); self.idle(rig); self.idle_timer = 8.0 + self.rand() * 10.0; }
                         Then::LieUp => { self.end_activity(rig); self.stand_up_play(rig, "lie_pajamas_stand_up"); }
                     }
@@ -614,6 +635,7 @@ impl Pet {
                 _ => {
                     self.then = None;
                     if self.change_to.is_some() { self.finish_change(rig, true); }
+                    if self.activity == Some(Activity::Music) { self.activity = None; }   // something else took over the sway
                     if !self.props_q.is_empty() || (self.activity.is_none() && !rig.props.is_empty()) { self.props_q.clear(); self.props_off(rig); }   // interrupted: her outfit's skins back
                 }
             }
@@ -646,6 +668,10 @@ impl Pet {
             if *left <= 0.0 { self.stop_walk(rig); }
         }
         if self.setup.is_some() { self.setup_tick(rig); }
+        else if rig.cues.borrow_mut().drain(..).any(|e| e == "loop_end") && self.music_on && self.activity == Some(Activity::Music) {
+            // the casual sway has an intro and outro around its loop: the middle repeats while the song plays
+            if let Some((e, _)) = self.then.as_ref().filter(|t| matches!(t.1, Then::Sway)).map(|t| (t.0, ())) { rig.rewind(e, if std::ptr::eq(rig.outfit, &CASUAL) { 0.47 } else { 0.0 }); }
+        }
         self.activity_tick(rig);
         if !self.busy && !self.dragging && !self.falling && self.down.is_none() && !self.sulking && !self.dozing && !self.talk.chain_on() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
         act
@@ -664,6 +690,7 @@ impl Pet {
         if p == "night" && !casual && !self.perched && idle_min > 3.0 && self.t > self.pillow_until && self.rand() < 0.5 && rig.has("sleep_pajamas_lie_down") { self.go_sleep(rig); return; }   // the bed goes on the floor, never on a title bar
         if self.perched && self.rand() < 0.6 { if casual { self.sit_down(rig) } else { self.lie_down(rig) } return; }   // on a window: often sits (pajamas: lies) on its edge
         if !casual && !self.perched && p != "night" && self.rand() < 0.15 { self.lie_down(rig); return; }   // pajamas, daytime: flops down on the floor
+        if self.music_on { self.sway(rig); return; }   // Spotify is playing: she listens instead of her usual routine
         let r = self.rand();
         // life.js: chair below 0.12, walk below 0.30. shortcut: no snack yet, that roll falls through to an action
         if casual && !self.perched && (14..17).contains(&c.hour) && self.snack_day != c.date_key() && r < 0.25 {   // afternoon dessert, once a day
@@ -913,6 +940,39 @@ impl Pet {
         self.frame_dirty = true;
     }
 
+    /// life.js sway: the game's stand_*_music (eyes closed, head swaying) while Spotify plays.
+    fn sway(&mut self, rig: &mut Rig) {
+        let a = if std::ptr::eq(rig.outfit, &CASUAL) { "stand_casual_music" } else { "stand_pajamas_music" };
+        if self.activity.is_some_and(|a| a != Activity::Music) || !rig.has(a) { return self.idle(rig); }
+        self.activity = Some(Activity::Music);
+        self.busy = true;
+        match rig.play(a, false) { Some(e) => self.then = Some((e, Then::Sway)), None => { self.activity = None; self.idle(rig); } }
+    }
+
+    /// life.js onMusic: Spotify's state changed (None: no Spotify session).
+    pub fn on_music(&mut self, rig: &mut Rig, song: Option<&Song>) {
+        let was = self.music_on;
+        self.music_on = song.is_some_and(|s| s.playing);
+        let name = song.filter(|s| !s.title.is_empty()).map(|s| if s.artist.is_empty() { s.title.clone() } else { format!("{} — {}", s.title, s.artist) });
+        if name.is_some() { self.talk.song = name.clone(); }
+        if self.tucked || self.setup.is_some() { return; }
+        if self.music_on && self.listen {   // Listen along: her own voiced lines about your music
+            let n = name.clone().unwrap_or_default();
+            if !was && self.t - self.music_talk_at > 20.0 * 60.0 { self.music_talk_at = self.t; let s = self.talk.fire_ids(MUSIC_START); self.apply(rig, s); }
+            else if was && n != self.last_song && !self.talk.say_line(Filter::Ids(SONG_LINES)) { let t = i18n::t(&self.talk.lang, "spotify.listen", &[("s", &n)]); self.talk.show(&t, 7000.0); }
+        }
+        if let Some(n) = name { self.last_song = n; }
+        if self.music_on && !was {
+            match self.activity {
+                Some(Activity::Sleep) => { let s = self.talk.fire("SleepNoisyDisturb", None, true); self.apply(rig, s.map(|s| Said { act: None, ..s })); }
+                Some(Activity::Sit) => Self::fidget(rig, "sit_casual_shake_leg", "sit_casual_idle"),
+                Some(Activity::Lie) => { if rig.current(T_BODY).is_some_and(|c| c.1 == "lie_pajamas_idle") { Self::fidget(rig, "lie_pajamas_shake_leg", "lie_pajamas_idle"); } }
+                None if !self.busy && !self.dragging && !self.talk.chain_on() => self.sway(rig),
+                _ => {}
+            }
+        }
+    }
+
     /// life.js propShow: each pose with its prop skin (cake, dessert, birthday confetti); her skins come back after.
     fn prop_show(&mut self, rig: &mut Rig, list: &[&'static str]) -> bool {
         if self.activity.is_some() || self.tucked || self.setup.is_some() || !std::ptr::eq(rig.outfit, &CASUAL) || !list.iter().all(|a| rig.has(a)) { return false; }
@@ -1052,6 +1112,8 @@ impl Pet {
         if let Some(e) = e { rig.set_mix_duration(e, 0.0); }   // vanished by then: no blend
     }
 
+    fn sit_or_lie(&mut self, rig: &mut Rig) { if std::ptr::eq(rig.outfit, &CASUAL) { self.sit_down(rig) } else { self.lie_down(rig) } }
+
     /// win.rs moved the window for sit_req (ok: there was an edge / floor under her).
     pub fn sit_moved(&mut self, rig: &mut Rig, ok: bool) {
         match self.activity {
@@ -1106,7 +1168,8 @@ impl Pet {
                 if self.t >= self.act_at {   // the sit-down played backwards, then back to a normal window position
                     self.activity = Some(Activity::Standing);
                     match rig.play("stand_casual_sit_down", false) { Some(e) => { rig.set_reverse(e); self.then = Some((e, Then::SatUp)); } None => { self.end_activity(rig); self.idle(rig); } }
-                } else if self.rand() < 0.5 {
+                } else if self.music_on { if self.rand() < 0.8 { Self::fidget(rig, "sit_casual_shake_leg", "sit_casual_idle"); } }   // legs swinging to the music
+                else if self.rand() < 0.5 {
                     let a = if self.rand() < 0.85 || self.t < self.look_until { "sit_casual_shake_leg" } else { "sit_casual_turnhead" };   // the head turn just once in a while
                     Self::fidget(rig, a, "sit_casual_idle");
                 }
@@ -1124,8 +1187,8 @@ impl Pet {
                 if self.t >= self.act_at {   // snap-vanish from the edge, fade in getting up
                     self.activity = Some(Activity::Standing);
                     match rig.play("lie_pajamas_snap", false) { Some(e) => self.then = Some((e, Then::LieUp)), None => { self.end_activity(rig); self.idle(rig); } }
-                } else if body == "lie_pajamas_idle" && self.rand() < 0.4 {
-                    let a = if self.adult && self.rand() < 0.4 { "lie_pajamas_flirt" } else { "lie_pajamas_shake_leg" };
+                } else if body == "lie_pajamas_idle" && self.rand() < if self.music_on { 0.8 } else { 0.4 } {
+                    let a = if self.adult && !self.music_on && self.rand() < 0.4 { "lie_pajamas_flirt" } else { "lie_pajamas_shake_leg" };
                     Self::fidget(rig, a, "lie_pajamas_idle");
                 }
             }
@@ -1205,7 +1268,7 @@ mod tests {
         assert_eq!(a, Act::StartDrag { grab: b });
         assert_eq!(rig.current(T_BODY).unwrap().1, "stand_pajamas_falling");
         pet.input(&mut rig, &v, Input::Up);
-        pet.landed(&mut rig);
+        pet.landed(&mut rig, false);
         step(&mut pet, &mut rig, 400, (0, 0));
         assert_eq!(rig.current(T_BODY).unwrap().1, PAJAMAS.idle);
         // tray pick: back to casual
@@ -1374,5 +1437,18 @@ mod tests {
         step(&mut pet, &mut rig, 2, (0, 0));
         assert_eq!(rig.current(T_BODY).unwrap().1, "stand_casual_clap");
         assert!(pet.talk.bubble().is_some_and(|(t, _)| !t.is_empty()), "milestone line");
+        // Spotify starts: she sways, and keeps swaying past the clip's end while it plays; it stops: back to idle
+        for _ in 0..1200 { step(&mut pet, &mut rig, 1, (0, 0)); if !pet.busy { break; } }
+        pet.talk.dismiss();
+        let song = Song { playing: true, title: "t".into(), artist: "a".into() };
+        pet.on_music(&mut rig, Some(&song));
+        assert_eq!(pet.activity, Some(Activity::Music));
+        assert_eq!(rig.current(T_BODY).unwrap().1, "stand_casual_music");
+        for _ in 0..1800 { step(&mut pet, &mut rig, 1, (0, 0)); }   // 30 s
+        assert_eq!(pet.activity, Some(Activity::Music), "still vibing");
+        assert_eq!(rig.current(T_BODY).unwrap().1, "stand_casual_music");
+        pet.on_music(&mut rig, Some(&Song { playing: false, ..song }));
+        for _ in 0..1800 { step(&mut pet, &mut rig, 1, (0, 0)); if pet.activity.is_none() { break; } }
+        assert_eq!(pet.activity, None);
     }
 }

@@ -254,7 +254,7 @@ impl Rig {
                 let d = (*event.c_ptr()).data;
                 if track_entry.track_index() == T_BODY && !d.is_null() && !(*d).name.is_null() {
                     let n = CStr::from_ptr((*d).name).to_string_lossy();
-                    if n.starts_with("show_") { cq.borrow_mut().push(n.into_owned()); }
+                    if n.starts_with("show_") || n == "loop_end" { cq.borrow_mut().push(n.into_owned()); }
                 }
                 if track_entry.track_index() == T_BODY && !d.is_null() && !(*d).audioPath.is_null() {
                     let p = CStr::from_ptr((*d).audioPath).to_string_lossy();
@@ -370,6 +370,8 @@ impl Rig {
     }
 
     pub fn set_mix_duration(&mut self, entry: usize, d: f32) { unsafe { (*(entry as *mut spTrackEntry)).mixDuration = d } }
+    /// Jump an entry back to t (a loop inside an animation: the music sway's loop / loop_end).
+    pub fn rewind(&mut self, entry: usize, t: f32) { unsafe { let e = entry as *mut spTrackEntry; (*e).trackTime = t; (*e).animationLast = t; (*e).nextAnimationLast = t; } }
     pub fn set_reverse(&mut self, entry: usize) { unsafe { (*(entry as *mut spTrackEntry)).reverse = 1 } }
     /// The root hold for the lie_* loops (authored ~2000 units above the root): her thighs on the ground line.
     pub fn lie_rest(&self) -> f32 { LIE_THIGH - self.data.y() }

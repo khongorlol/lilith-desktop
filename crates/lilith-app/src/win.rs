@@ -40,11 +40,16 @@ struct Shared {
     reload: AtomicBool,
     chat_in: Mutex<Vec<String>>,
     card: Mutex<Option<pet::opening::CardReq>>,
+    /// Files Claude worked on (newest first, edited?) and its last working folder (main.js noteFile / lastCwd).
+    files: Mutex<(Vec<(String, bool)>, String)>,
+    say: Mutex<Vec<String>>,
     driving: AtomicBool,     // a Drive-mode Claude process is running
     stop_drive: AtomicBool,  // kill switch from the menu   // lines typed in the chat box
     hooks: Mutex<std::sync::mpsc::Receiver<serde_json::Value>>,   // Claude Code hook events from the receiver thread   // size / screen / quality changed: the render thread starts over at the new window size
     work_area: Mutex<RECT>,
     error: Mutex<Option<String>>,
+    music: crate::music::Now,   // Spotify's now playing, from its watcher thread
+    head_y: AtomicI32,   // top of her hair, window px (the right-click bar sits above it)
 }
 
 static QUALITY: AtomicI32 = AtomicI32::new(0);
@@ -148,7 +153,18 @@ fn menu_at(hwnd: HWND) {
     let (mons, ds) = displays();
     let primary = mons.iter().position(|m| m.primary).unwrap_or(0).to_string();
     let screens: Vec<String> = ds.iter().enumerate().map(|(i, d)| lilith_core::settings::display_label(d, i, &primary)).collect();
-    match crate::menu::show(hwnd, s.tucked.load(SeqCst), s.pajamas.load(SeqCst), s.driving.load(SeqCst), &screens) {
+    let files = s.files.lock().unwrap().0.clone();
+    match crate::menu::show(hwnd, s.tucked.load(SeqCst), s.pajamas.load(SeqCst), s.driving.load(SeqCst), &screens, &files) {
+        Pick::Launch(what) => launch(what),
+        Pick::File(i) => if let Some((p, _)) = files.get(i) { show_file(p) },
+        Pick::CopyLog => copy_log(),
+        Pick::Hook(on) => {
+            let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+            let hook = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("lilith-hook.exe"))).unwrap_or_default();
+            let port = std::env::var("LILITH_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(47824);
+            let r = if on { if hook.is_file() { lilith_core::claude_hooks::install(&hook, &home, port) } else { Err(lilith_core::claude_hooks::HookError::BadPath("lilith-hook.exe is missing from this install. Reinstall Lilith.")) } } else { lilith_core::claude_hooks::uninstall(&home) };
+            match r { Ok(_) => { crate::menu::set_value("claudeHook", on.into()); log(&format!("claude hook {}", if on { "installed" } else { "removed" })); } Err(e) => fatal(&format!("Claude hook not changed: {e}")) }
+        }
         Pick::None => {}
         Pick::Quit => unsafe { let _ = DestroyWindow(hwnd); },
         Pick::Tuck => s.input.lock().unwrap().push(pet::Input::Sys("tuck")),
@@ -170,6 +186,71 @@ fn menu_at(hwnd: HWND) {
             s.win_y.store(b.top, SeqCst);
             if (r.right - r.left, r.bottom - r.top) != (b.right - b.left, b.bottom - b.top) || force { s.reload.store(true, SeqCst); }
         }
+    }
+}
+
+/// main.js launch: Claude Code / Codex in a terminal at Claude's last folder, or the web apps.
+fn launch(what: &str) {
+    use std::os::windows::process::CommandExt;
+    let open = |url: &str| unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); };
+    match what {
+        "claude-web" => return open("https://claude.ai/new"),
+        "chatgpt-web" => return open("https://chatgpt.com/"),
+        _ => {}
+    }
+    let (cmd, name, install, line) = if what == "claude" { ("claude", "Claude Code", "npm install -g @anthropic-ai/claude-code", "cli.claude") } else { ("codex", "Codex (ChatGPT CLI)", "npm install -g @openai/codex", "cli.codex") };
+    let on_path = std::process::Command::new("where.exe").arg(cmd).creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+    if !on_path { return say_key("cli.missing", &[("name", name), ("cmd", install)]); }
+    let cwd = Some(shared().files.lock().unwrap().1.clone()).filter(|d| std::path::Path::new(d).is_dir())
+        .unwrap_or_else(|| std::env::var("USERPROFILE").unwrap_or_default());
+    say_key(line, &[]);
+    let wt = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Microsoft").join("WindowsApps").join("wt.exe");
+    let r = if wt.exists() { std::process::Command::new(wt).args(["new-tab", "-d", &cwd, "cmd", "/k", cmd]).current_dir(&cwd).spawn() }
+        else { std::process::Command::new("cmd.exe").args(["/c", "start", "", "/D", &cwd, "cmd", "/k", cmd]).current_dir(&cwd).creation_flags(0x0800_0000).spawn() };
+    if let Err(e) = r { log(&format!("launch {cmd}: {e}")); }
+}
+
+/// main.js music: Spotify transport off the UI thread, then what's playing in her bubble.
+fn music(action: &'static str) {
+    std::thread::spawn(move || {
+        let lang = crate::menu::str_of(&crate::menu::get(), "lang");
+        let t = |k: &str| lilith_life::i18n::t(&lang, k, &[]);
+        let line = match crate::music::control(action) {
+            Some(m) => format!("♪ {}{}{}", m.title, if m.artist.is_empty() { String::new() } else { format!(" — {}", m.artist) }, if m.playing { String::new() } else { t("spotify.paused") }),
+            None => t("spotify.none"),
+        };
+        shared().say.lock().unwrap().push(line);
+    });
+}
+
+/// One of her UI lines in the bubble (render thread picks it up).
+fn say_key(key: &str, vars: &[(&str, &str)]) {
+    let lang = crate::menu::str_of(&crate::menu::get(), "lang");
+    shared().say.lock().unwrap().push(lilith_life::i18n::t(&lang, key, vars));
+}
+
+fn show_file(p: &str) {
+    let name = std::path::Path::new(p).file_name().map_or(p.to_owned(), |n| n.to_string_lossy().into_owned());
+    if !std::path::Path::new(p).exists() { return say_key("point.gone", &[("f", &name)]); }
+    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{p}")).spawn();
+}
+
+/// Tray -> Copy log: the end of the log plus versions, for a bug report (clip.exe takes UTF-16 with a BOM).
+fn copy_log() {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    let log_file = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LilithRust").join("lilith.log");
+    let text = std::fs::read_to_string(log_file).unwrap_or_default();
+    let tail: Vec<&str> = text.lines().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
+    let set = crate::menu::get();
+    let head = format!("Lilith {} (Rust) | Windows | lang {} | quality {}\n", env!("CARGO_PKG_VERSION"), crate::menu::str_of(&set, "lang"), crate::menu::str_of(&set, "quality"));
+    let body = head + &tail.join("\n");
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in body.encode_utf16() { bytes.extend_from_slice(&u.to_le_bytes()); }
+    if let Ok(mut c) = std::process::Command::new("clip.exe").creation_flags(0x0800_0000).stdin(std::process::Stdio::piped()).spawn() {
+        if let Some(mut i) = c.stdin.take() { let _ = i.write_all(&bytes); }
+        let _ = c.wait();
+        say_key("logCopied", &[]);
     }
 }
 
@@ -209,7 +290,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             LRESULT(0)
         }
-        WM_RBUTTONUP | WM_CONTEXTMENU => { menu_at(hwnd); LRESULT(0) }
+        WM_RBUTTONUP | WM_CONTEXTMENU => {   // pet.js contextmenu: the bar above her head (the tray keeps the full menu)
+            if s.tucked.load(SeqCst) { menu_at(hwnd); return LRESULT(0); }
+            let mut r = RECT::default();
+            unsafe { let _ = GetWindowRect(hwnd, &mut r); }
+            let dpi = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
+            let y = (r.top + s.head_y.load(SeqCst) - (10.0 * dpi) as i32).max(r.top + (40.0 * dpi) as i32);
+            crate::bar::toggle((r.left + r.right) / 2, y, dpi, move |a| match a {
+                "settings" => menu_at(hwnd),
+                m if m.starts_with("music-") => music(&m[6..]),
+                a => launch(a),
+            });
+            LRESULT(0)
+        }
         crate::menu::WM_APP_TRAY => {
             let ev = (lp.0 & 0xffff) as u32;
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP { menu_at(hwnd); }
@@ -297,6 +390,20 @@ fn desk_count() -> Option<usize> {
     (!counts.is_empty()).then(|| counts.iter().sum())
 }
 
+/// main.js noteFile: a Read / Edit / Write hook event's file, newest first, ten at most; an edit marks it.
+fn note_file(files: &Mutex<(Vec<(String, bool)>, String)>, evt: &serde_json::Value) {
+    let mut g = files.lock().unwrap();
+    if let Some(c) = evt["cwd"].as_str().filter(|c| !c.is_empty()) { g.1 = c.to_owned(); }
+    let tool = evt["tool_name"].as_str().unwrap_or("");
+    let Some(p) = evt["tool_input"]["file_path"].as_str().filter(|_| evt["hook_event_name"] == "PreToolUse" && ["Edit", "Write", "Read", "Notebook"].iter().any(|k| tool.contains(k))) else { return };
+    let base = if g.1.is_empty() { std::env::var("USERPROFILE").unwrap_or_default() } else { g.1.clone() };
+    let full = std::path::Path::new(&base).join(p).to_string_lossy().into_owned();
+    let edit = !tool.contains("Read") || g.0.iter().any(|f| f.0 == full && f.1);
+    g.0.retain(|f| f.0 != full);
+    g.0.insert(0, (full, edit));
+    g.0.truncate(10);
+}
+
 fn rip_dir() -> std::path::PathBuf {
     std::env::var_os("LILITH_RIP").map(Into::into).unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("LilithRip"))
 }
@@ -338,9 +445,9 @@ pub fn run() -> std::result::Result<(), String> {
     let (hook_tx, hook_rx) = std::sync::mpsc::channel();
     let port = lilith_core::receiver::port_from_env();
     match lilith_core::receiver::start(port, hook_tx) { Ok(a) => log(&format!("hooks on {a}")), Err(e) => log(&format!("hook port {port} busy: {e}")) }
-    let s = Arc::new(Shared { hooks: Mutex::new(hook_rx), chat_in: Mutex::new(Vec::new()), card: Mutex::new(None), driving: AtomicBool::new(false), stop_drive: AtomicBool::new(false), hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
+    let s = Arc::new(Shared { hooks: Mutex::new(hook_rx), chat_in: Mutex::new(Vec::new()), card: Mutex::new(None), files: Mutex::new((Vec::new(), String::new())), say: Mutex::new(Vec::new()), driving: AtomicBool::new(false), stop_drive: AtomicBool::new(false), hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
         input: Mutex::new(Vec::new()), quit: AtomicBool::new(false), hover: AtomicBool::new(false), tucked: AtomicBool::new(false), pajamas: AtomicBool::new(false), reload: AtomicBool::new(false),
-        work_area: Mutex::new(work), error: Mutex::new(None) });
+        work_area: Mutex::new(work), error: Mutex::new(None), head_y: AtomicI32::new(0), music: crate::music::watch() });
     let _ = SHARED.set(s.clone());
 
     let hwnd = unsafe {
@@ -509,10 +616,12 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let (drive_tx, drive_rx) = std::sync::mpsc::channel::<crate::drive::DriveEv>();
     let (ask_tx, ask_rx) = std::sync::mpsc::channel::<(String, lilith_cc::Decision, serde_json::Value)>();
     let mut drive_streaming = false;
+    let mut last_song: Option<pet::Song> = None;
     let apply = |pet: &mut pet::Pet, set: &lilith_core::settings::Settings| {
         use crate::menu::{flag, str_of};
         pet.day_cycle = flag(set, "dayCycle");
         pet.clock_clothes = flag(set, "clockClothes");
+        pet.listen = flag(set, "listen");
         pet.talk.voice = lilith_core::settings::effective_voice(set).to_owned();
         pet.talk.chatter = str_of(set, "chatter");
         let profile = set.get("profile").and_then(lilith_core::profile::clean);   // her name for you; minors never get the teasing
@@ -638,7 +747,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             let (top, id) = lilith_core::settings::landing(&wins, x as f64 + w as f64 / 2.0, (y + h as i32) as f64, wa.bottom as f64);
             let floor = top as i32 - h as i32;
             let in_air = y < floor - 2;
-            pet.fall_start(&mut rig, in_air);
+            pet.fall_start(&mut rig, in_air, !in_air && id.is_some());
             if in_air { fall = Some((motion::Fall::new(y as f64, floor as f64, (wa.bottom - wa.top) as f64), x, id)); }
             else {
                 if (x, y) != (s.win_x.load(SeqCst), floor) {
@@ -649,10 +758,17 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 perch = id.and_then(|id| wins.iter().find(|r| r.id == id)).map(|r| (r.id, x - r.x as i32));
             }
         }
+        for t in std::mem::take(&mut *s.say.lock().unwrap()) { pet.talk.show_default(&t); }
+        let now_song = s.music.lock().unwrap().clone();
+        if now_song != last_song { log(&format!("spotify {}", now_song.as_ref().map_or("none", |m| if m.playing { "playing" } else { "paused" }))); last_song = now_song; if tuck_anim.is_none() { pet.on_music(&mut rig, last_song.as_ref()); } }
         let typed: Vec<String> = std::mem::take(&mut *s.chat_in.lock().unwrap());
         if s.stop_drive.swap(false, SeqCst) { if let Some(mut d) = drive.take() { d.kill(); log("drive: stopped from the menu"); pet.chat_error(&mut rig, "Claude stopped."); } }
         for text in typed {
             pet.chat_sent(&mut rig);
+            // main.js musicWord: a message that is only "next", "skip", "pause"... goes to Spotify instead of her chat
+            let w = text.trim().trim_end_matches(['.', '!']).to_lowercase();
+            let w = w.strip_suffix(" song").or_else(|| w.strip_suffix(" track")).unwrap_or(&w);
+            if let Some(a) = match w { "next" | "skip" => Some("next"), "previous" | "prev" | "back" => Some("prev"), "pause" | "play" | "resume" => Some("toggle"), _ => None } { music(a); continue; }
             // Drive mode: explicit only ("/cc ..." or "/claude ..."); everything else is her own chat
             if let Some(cc) = text.strip_prefix("/cc ").or_else(|| text.strip_prefix("/claude ")).map(str::trim).filter(|t| !t.is_empty()) {
                 if drive.is_none() {
@@ -731,6 +847,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         while let Some(evt) = s.hooks.lock().unwrap().try_recv().ok() {
             last_hook = Some(Instant::now());
             log(&format!("claude {} {}{}", evt["hook_event_name"].as_str().unwrap_or(""), evt["tool_name"].as_str().unwrap_or(""), if pet.tucked { " (tucked, ignored)" } else { "" }));
+            note_file(&s.files, &evt);
             if tuck_anim.is_none() { pet.on_claude(&mut rig, &evt); }
         }
         if let pet::Act::StartDrag { grab } = pet.tick(&mut rig, &view, (cur.x, cur.y), dt) {
@@ -779,7 +896,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 let (x, id) = (*x, *id);
                 fall = None;
                 perch = id.and_then(|id| wins.iter().find(|r| r.id == id)).map(|r| (r.id, x - r.x as i32));
-                pet.landed(&mut rig);
+                pet.landed(&mut rig, perch.is_some());
             }
         }
 
@@ -919,9 +1036,10 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         }
 
         gfx.draw(&rs, (zoom, cx, cy), false, alpha).map_err(|e| format!("draw: {e}"))?;
+        let top = rs.iter().flat_map(|r| r.vertices.iter()).map(|v| v[1]).fold(f32::MIN, f32::max) as f64;
+        s.head_y.store((h as f64 / 2.0 - (top - cy) / zoom) as i32, SeqCst);
         if let Some((text, opacity)) = pet.talk.bubble() {
             // bottom edge 10 px above the top of her hair (pet.js layoutUi)
-            let top = rs.iter().flat_map(|r| r.vertices.iter()).map(|v| v[1]).fold(f32::MIN, f32::max) as f64;
             let bottom = (h as f64 / 2.0 - (top - cy) / zoom - 10.0 * dpi) as f32;
             if let Err(e) = gfx.bubble(&crate::gfx::Bubble { text, bottom, opacity, dpi: dpi as f32 }) { log(&format!("bubble: {e}")); }
         }

@@ -66,6 +66,10 @@ const ID_FILE: usize = 6;
 const ID_TALK: usize = 7;
 const ID_STOP_CC: usize = 8;
 const ID_ABOUT: usize = 9;
+const ID_OPEN: usize = 10;       // + claude, codex, claude web, gpt web
+const ID_COPY_LOG: usize = 15;
+const ID_HOOK: usize = 16;
+const ID_FILES: usize = 900;     // + index into the files list
 const ID_FLAG: usize = 100;      // + index into FLAGS
 const ID_SIZE: usize = 200;      // + index into SIZES
 const ID_SCREEN: usize = 300;    // 300 primary, 301 largest, 310 + monitor index
@@ -74,13 +78,15 @@ const ID_VOICE: usize = 500;
 const ID_CHATTER: usize = 600;
 const ID_LANG: usize = 700;
 
-const FLAGS: [(&str, &str); 5] = [("dayCycle", "m.day"), ("clockClothes", "m.clockClothes"), ("appAware", "m.appAware"), ("hideFullscreen", "m.hideFull"), ("alwaysOnTop", "m.top")];
+const FLAGS: [(&str, &str); 6] = [("listen", "m.listen"), ("dayCycle", "m.day"), ("clockClothes", "m.clockClothes"), ("appAware", "m.appAware"), ("hideFullscreen", "m.hideFull"), ("alwaysOnTop", "m.top")];
 const QUALITIES: [&str; 3] = ["auto", "high", "low"];
 const VOICES: [&str; 3] = ["jp", "cn", "off"];
 const CHATTERS: [&str; 3] = ["chatty", "normal", "quiet"];
 
 /// What a menu pick asks of the app.
-pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload, Setup }
+pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload, Setup, Launch(&'static str), File(usize), CopyLog, Hook(bool) }
+
+const OPEN: [(&str, &str); 4] = [("claude", "m.claudeCli"), ("chatgpt", "m.codexCli"), ("claude-web", "m.claudeWeb"), ("chatgpt-web", "m.gptWeb")];
 
 unsafe fn item(m: HMENU, id: usize, text: &str, checked: bool, radio: bool) {
     let _ = AppendMenuW(m, MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED }, id, &HSTRING::from(text));
@@ -91,13 +97,25 @@ unsafe fn item(m: HMENU, id: usize, text: &str, checked: bool, radio: bool) {
 }
 
 /// monitors: display labels in order.
-pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, driving: bool, screens: &[String]) -> Pick {
+/// files: what Claude worked on, newest first (path, edited).
+pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, driving: bool, screens: &[String], files: &[(String, bool)]) -> Pick {
     let s = get();
     let lang = str_of(&s, "lang");
     let tr = |k: &str| t(&lang, k, &[]);
     unsafe {
         let menu = CreatePopupMenu().unwrap();
         item(menu, ID_TUCK, &tr(if tucked { "m.wake" } else { "m.tuck" }), false, false);
+        let open = CreatePopupMenu().unwrap();
+        for (i, (_, k)) in OPEN.iter().enumerate() { item(open, ID_OPEN + i, &tr(k), false, false); }
+        let _ = AppendMenuW(menu, MF_POPUP, open.0 as usize, &HSTRING::from(tr("m.open")));
+        let fm = CreatePopupMenu().unwrap();
+        for (i, (p, edit)) in files.iter().enumerate() {
+            let f = std::path::Path::new(p);
+            let label = format!("{}  {}   {}", if *edit { '✎' } else { '·' }, f.file_name().map_or(p.clone(), |n| n.to_string_lossy().into_owned()), f.parent().map_or(String::new(), |d| d.display().to_string()));
+            item(fm, ID_FILES + i, &label, false, false);
+        }
+        if files.is_empty() { let _ = AppendMenuW(fm, MF_STRING | MF_GRAYED, 0, &HSTRING::from(tr("m.filesNone"))); }
+        let _ = AppendMenuW(menu, MF_POPUP, fm.0 as usize, &HSTRING::from(tr("m.files")));
         item(menu, ID_TALK, &tr("m.talk"), false, false);
         if driving { item(menu, ID_STOP_CC, "Stop Claude (Drive)", false, false); }
         item(menu, ID_CASUAL, &tr("m.casual"), !pajamas, true);
@@ -143,10 +161,12 @@ pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, driving: bool, screens: &[S
         let _ = AppendMenuW(set_m, MF_POPUP, ch.0 as usize, &HSTRING::from(tr("m.chatter")));
         let who = s.get("profile").and_then(lilith_core::profile::clean).map(|p| p.name);
         item(set_m, ID_ABOUT, &who.map_or_else(|| tr("m.about"), |n| t(&lang, "m.aboutName", &[("name", &n)])), false, false);
+        item(set_m, ID_HOOK, &tr("m.hook"), flag(&s, "claudeHook"), false);
         item(set_m, ID_RESET, &tr("m.reset"), false, false);
         item(set_m, ID_FILE, &tr("m.file"), false, false);
         let _ = AppendMenuW(menu, MF_POPUP, set_m.0 as usize, &HSTRING::from(tr("m.settings")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        item(menu, ID_COPY_LOG, &tr("m.copyLog"), false, false);
         item(menu, ID_QUIT, &format!("{} (Rust)", tr("m.quit")), false, false);
 
         let mut p = POINT::default();
@@ -166,6 +186,10 @@ fn pick(cmd: usize, s: &Settings) -> Pick {
         ID_TALK => Pick::Talk,
         ID_STOP_CC => Pick::StopClaude,
         ID_ABOUT => Pick::Setup,
+        ID_COPY_LOG => Pick::CopyLog,
+        ID_HOOK => Pick::Hook(!flag(s, "claudeHook")),
+        c if (ID_OPEN..ID_OPEN + OPEN.len()).contains(&c) => Pick::Launch(OPEN[c - ID_OPEN].0),
+        c if (ID_FILES..ID_FILES + 10).contains(&c) => Pick::File(c - ID_FILES),
         ID_CASUAL => Pick::Outfit("casual"),
         ID_PAJAMAS => Pick::Outfit("pajamas"),
         ID_RESET => { set("pos", Value::Null); Pick::Relayout }
