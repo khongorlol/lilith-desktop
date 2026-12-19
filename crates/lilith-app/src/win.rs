@@ -617,6 +617,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let (mut h, normal_h) = (h, h);
     let mut normal_rect: Option<RECT> = None;   // the standing window while a wide pose (sofa, bed) is framed
     let mut act_tuck_at = std::env::args().collect::<Vec<_>>().windows(2).any(|a| a[0] == "--act" && a[1] == "tuck").then(Instant::now);
+    let mut desk_check = Some(Instant::now());   // setup.js: 15 s in, did your desktop change a lot?
     let mut bubble_hit: Option<crate::gfx::BubbleHit> = None;   // last frame's bubble and chips, window px
     let mut skip_up = false;   // a press on the bubble: its release isn't hers either
     let mut poof = 9.0f64;   // seconds since the window jumped for a new frame
@@ -665,6 +666,8 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         crate::chat::persona(&user, lname, &lilith_core::profile::persona_lines(profile.as_ref()), &lines)
     };
     let mut persona = persona_of(&pet.talk, &set);
+    // main.js availableLangs: English plus every language the game has lines for
+    pet.langs = lilith_core::settings::LANGS.iter().filter(|l| l.0 == "en" || rip_dir().join("dialogue").join(format!("lines_{}.json", l.0)).exists()).map(|l| (l.0.to_owned(), l.1.to_owned())).collect();
     let mut history: Vec<serde_json::Value> = vec![];
     let (mut chat_turn, mut chat_mode, mut chat_user) = (0u64, None::<bool>, String::new());
     let (chat_tx, chat_rx) = std::sync::mpsc::channel::<(u64, crate::chat::ChatEv)>();
@@ -976,6 +979,8 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         }
         if let Some(c) = pet.card.take() { *s.card.lock().unwrap() = Some(c); pet.card_close = false; unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_CARD, WPARAM(0), LPARAM(0)); } }
         if std::mem::take(&mut pet.card_close) { *s.card.lock().unwrap() = None; unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_CARD, WPARAM(0), LPARAM(0)); } }
+        if desk_check.is_some_and(|t| t.elapsed().as_secs() >= 15) && !pet.setup_on() { desk_check = None; if set.get("profile").is_some_and(|p| !p.is_null()) { if let Some(n) = desk_count() { pet.desk_changed(&rip_dir(), n); } } }
+        if let Some(l) = pet.lang_out.take() { crate::menu::set_value("lang", l.into()); }   // setup's language step: lines reload on the settings change
         if let Some(p) = pet.profile_out.take() { crate::menu::set_value("profile", p); log("profile saved"); }
         // sofa / bed: a window sized to the pose, feet still on the floor; she vanishes for the jump (pet.js poof)
         if std::mem::take(&mut pet.frame_dirty) && tuck_anim.is_none() {

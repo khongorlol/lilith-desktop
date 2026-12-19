@@ -15,7 +15,7 @@ pub enum Card {
 pub struct CardReq { pub card: Card, pub error: String, pub ok: String, pub skip: String }
 
 #[derive(Clone, Copy, Debug)]
-enum Step { Cue(&'static str), AskName, ConfirmName, AskAge, AskGender, AskBirthday, Questions, AskQuestion, Save, End }
+enum Step { Cue(&'static str), AskLang, AskName, ConfirmName, AskAge, AskGender, AskBirthday, Questions, AskQuestion, Save, End }
 
 const GENDERS: [&str; 4] = ["male", "female", "nonbinary", "unsaid"];
 // the same lines in the dialogue table (both voice takes): her voice and bubble always match
@@ -75,6 +75,7 @@ impl Pet {
         self.then = None;
         let op = Opening::load(rip);
         let mut steps: VecDeque<Step> = [Step::Cue("intro_1"), Step::Cue("intro_2")].into();
+        if self.langs.len() >= 2 { steps.push_front(Step::AskLang); }   // setup.js: language first, the performance plays in it
         if let Some(n) = desk { steps.push_back(Step::Cue(desk_key(n))); }
         if !user.is_empty() { steps.push_back(Step::Cue("name_ask_sys")); }
         steps.push_back(Step::Cue("name_ask"));
@@ -83,6 +84,17 @@ impl Pet {
         let draft = profile.and_then(|p| p.as_object().cloned()).unwrap_or_default();
         let questions = (0..QUESTIONS.len()).filter(|&i| op.text(QUESTIONS[i].0, "en").is_some()).collect();
         self.setup = Some(Box::new(SetupRun { op, steps, cue: None, asked: None, draft, questions, first_q: true, user: user.to_owned(), outfit, rerun: profile.is_some() }));
+    }
+
+    /// setup.js deskChanged: 15 s after a normal start, a comment when your desktop changed a lot since last time.
+    pub fn desk_changed(&mut self, rip: &std::path::Path, count: usize) {
+        let was = self.talk.mem.str("desk").parse::<usize>().ok();
+        self.talk.mem.set_str("desk", count.to_string());
+        let Some(was) = was else { return };
+        if self.busy || self.setup.is_some() || self.tucked || self.talk.chain_on() { return; }
+        let d = count.abs_diff(was);
+        let key = if d >= was.max(15) { "desk_changed_major" } else if d >= 5 { "desk_changed" } else { return };   // shortcut: thresholds guessed (as 1.0.3)
+        if let Some(t) = Opening::load(rip).text(key, &self.talk.lang) { let ms = (t.chars().count() as f64 * 80.0).max(3500.0); self.talk.show(&t, ms); }
     }
 
     /// Esc on a re-run (a profile exists): back to normal, nothing saved.
@@ -148,6 +160,12 @@ impl Pet {
                 let (m, d) = b.split_once('-').map_or((1, 1), |(m, d)| (m.parse().unwrap_or(1), d.parse().unwrap_or(1)));
                 Card::Birthday { month: m, day: d }
             }
+            Step::AskLang => {   // the current one first: Enter keeps it
+                let cur = self.talk.lang.clone();
+                let mut b: Vec<(String, String)> = self.langs.iter().map(|(t, l)| (l.clone(), t.clone())).collect();
+                b.sort_by_key(|x| x.1 != cur);
+                Card::Buttons(b)
+            }
             Step::AskQuestion => Card::Buttons(run.questions.iter().map(|&i| (run.op.text(QUESTIONS[i].0, "en").unwrap_or_default(), i.to_string())).collect()),
             _ => return,
         };
@@ -180,6 +198,7 @@ impl Pet {
                     }
                 }
             }
+            Step::AskLang => { if self.langs.iter().any(|l| l.0 == a) && a != self.talk.lang { self.lang_out = Some(a.to_owned()); } }
             Step::AskGender => { run.draft.insert("gender".into(), (if GENDERS.contains(&a) { a } else { "unsaid" }).into()); }
             Step::AskBirthday => { run.draft.insert("birthday".into(), if a == "skip" { serde_json::Value::Null } else { a.into() }); }
             Step::AskQuestion => {
@@ -225,6 +244,7 @@ impl Pet {
                 self.ask_step(rig, step, String::new());
             }
             Step::AskGender => { self.talk.show(&i18n::t(&self.talk.lang, "askGender", &[]), 0.0); self.ask_step(rig, step, String::new()); }
+            Step::AskLang => { self.talk.show("Language? / 语言？ / 言語？", 0.0); self.ask_step(rig, step, String::new()); }
             Step::Questions => {   // "Is there anything you'd like to know about Lilith?" until all three are asked
                 if run.questions.is_empty() { return; }
                 let first = std::mem::replace(&mut run.first_q, false);
