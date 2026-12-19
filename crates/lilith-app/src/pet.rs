@@ -41,7 +41,7 @@ pub mod opening;
 #[derive(Debug, PartialEq)]
 pub enum Act { None, StartDrag { grab: (i32, i32) } }
 
-enum Then { Idle, Changed, WalkEnd(i32), EndChair, Snap, WokeUp, SatUp, LieUp }
+enum Then { Idle, Changed, WalkEnd(i32), EndChair, Snap, WokeUp, SatUp, LieUp, Prop }
 
 /// life.js activity: her chair (sofa) and her bed, each framed in a resized window.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -128,7 +128,15 @@ pub struct Pet {
     pub card_close: bool,
     /// A finished profile for win.rs to save (settings "profile").
     pub profile_out: Option<serde_json::Value>,
+    props_q: Vec<&'static str>,   // the prop routine's poses still to come (reversed)
+    snack_day: String,
+    /// Your birthday 'MM-DD' (profile) and the first-start time (settings "since", ms) for the milestones.
+    pub birthday: Option<String>,
+    pub since_ms: i64,
+    milestone_at: f64,
 }
+
+const MILESTONES: &[i64] = &[7, 30, 50, 100, 200, 300, 500, 730, 1000];
 
 enum Later { Comeback(i64), AfternoonNap(i64), Act(u8) }
 
@@ -137,7 +145,7 @@ impl Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None, props_q: vec![], snack_day: String::new(), birthday: None, since_ms: 0, milestone_at: 20.0 }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -185,6 +193,11 @@ impl Pet {
         if (6..9).contains(&c.hour) && self.talk.mem.str("morning") != c.date_key() {
             let s = self.talk.fire("TimeMorning", None, false);
             if self.apply(rig, s) { self.talk.mem.set_str("morning", c.date_key()); return; }
+        }
+        if self.birthday.as_deref() == Some(format!("{:02}-{:02}", c.month, c.day).as_str()) {   // cake, confetti and a gift
+            self.birthday_party(rig);
+            let s = self.talk.fire("Birthday", None, false);
+            if self.apply(rig, s.map(|s| Said { act: None, ..s })) { return; }
         }
         if [0, 6].contains(&c.weekday) && self.rand() < 0.4 { let s = self.talk.fire("Weekend", None, false); if self.apply(rig, s) { return; } }
         let s = self.talk.fire(if self.talk.song.is_some() { "EnterGameListeningMusic" } else { "EnterGame" }, None, false);
@@ -593,11 +606,16 @@ impl Pet {
                         Then::EndChair => { self.end_activity(rig); self.idle(rig); }
                         Then::Snap => match rig.play("sleep_pajamas_snap", false) { Some(e) => self.then = Some((e, Then::WokeUp)), None => self.woke_up(rig) },
                         Then::WokeUp => self.woke_up(rig),
+                        Then::Prop => self.prop_next(rig),
                         Then::SatUp => { self.end_activity(rig); self.idle(rig); self.idle_timer = 8.0 + self.rand() * 10.0; }
                         Then::LieUp => { self.end_activity(rig); self.stand_up_play(rig, "lie_pajamas_stand_up"); }
                     }
                 },
-                _ => { self.then = None; if self.change_to.is_some() { self.finish_change(rig, true); } }
+                _ => {
+                    self.then = None;
+                    if self.change_to.is_some() { self.finish_change(rig, true); }
+                    if !self.props_q.is_empty() || (self.activity.is_none() && !rig.props.is_empty()) { self.props_q.clear(); self.props_off(rig); }   // interrupted: her outfit's skins back
+                }
             }
         }
 
@@ -616,6 +634,7 @@ impl Pet {
         for k in sounds { self.talk.sfx(&k); }
         let said = self.talk.tick(dt);
         self.apply(rig, said);
+        if self.t >= self.milestone_at { self.milestone_at = self.t + 60.0; self.milestone(rig); }
         if self.t >= self.day_check_at { self.day_check_at = self.t + 60.0; self.say_day(rig); }
         if self.sulking && Clock::now().ms > self.talk.mood.sulk_until { self.end_sulk(rig, false); }
         self.look(rig, v, dt);
@@ -647,6 +666,10 @@ impl Pet {
         if !casual && !self.perched && p != "night" && self.rand() < 0.15 { self.lie_down(rig); return; }   // pajamas, daytime: flops down on the floor
         let r = self.rand();
         // life.js: chair below 0.12, walk below 0.30. shortcut: no snack yet, that roll falls through to an action
+        if casual && !self.perched && (14..17).contains(&c.hour) && self.snack_day != c.date_key() && r < 0.25 {   // afternoon dessert, once a day
+            self.snack_day = c.date_key();
+            if self.prop_show(rig, &["stand_casual_dessert_up", "stand_casual_dessert_idle", "stand_casual_dessert_idle", "stand_casual_dessert_idle"]) { return; }
+        }
         if casual && !self.perched && r < 0.12 && rig.has("stand_casual_to_sofa") { self.pull_chair(rig); return; }
         if casual && !self.perched && (0.12..0.30).contains(&r) && rig.has("left_casual_walk") { let d = if self.rand() < 0.5 { -1 } else { 1 }; self.start_walk(rig, d); return; }
         let r = self.rand();
@@ -888,6 +911,47 @@ impl Pet {
         rig.apply_outfit(o);
         rig.frame = rig.bounds_of(anims, rest);
         self.frame_dirty = true;
+    }
+
+    /// life.js propShow: each pose with its prop skin (cake, dessert, birthday confetti); her skins come back after.
+    fn prop_show(&mut self, rig: &mut Rig, list: &[&'static str]) -> bool {
+        if self.activity.is_some() || self.tucked || self.setup.is_some() || !std::ptr::eq(rig.outfit, &CASUAL) || !list.iter().all(|a| rig.has(a)) { return false; }
+        self.busy = true;
+        rig.ctl.animation_state.set_empty_animation(T_FACE, 0.2);
+        self.props_q = list.iter().rev().copied().collect();
+        self.prop_next(rig);
+        true
+    }
+    fn prop_next(&mut self, rig: &mut Rig) {
+        let Some(a) = self.props_q.pop() else { self.props_off(rig); return self.idle(rig) };
+        // demo.js skinsFor
+        rig.props = if a.contains("cake") || a.contains("dessert") { vec!["default/cake"] } else if a.contains("confetti") || a.starts_with("show_") { vec!["default/birthday"] } else { vec![] };
+        let o = rig.outfit;
+        rig.apply_outfit(o);
+        match rig.play(a, false) { Some(e) => self.then = Some((e, Then::Prop)), None => { self.props_q.clear(); self.props_off(rig); self.idle(rig); } }
+    }
+    fn props_off(&mut self, rig: &mut Rig) { if !rig.props.is_empty() { rig.props.clear(); let o = rig.outfit; rig.apply_outfit(o); } }
+    fn birthday_party(&mut self, rig: &mut Rig) {
+        self.prop_show(rig, &["stand_casual_cake_up", "stand_casual_cake_idle", "stand_casual_cake_idle", "stand_casual_cake_end", "stand_casual_confetti", "stand_casual_gift_give"]);
+    }
+
+    /// alive.js milestone: 7, 30, 50... days together (and every year): confetti and a gift, once that day.
+    fn milestone(&mut self, rig: &mut Rig) {
+        if self.since_ms <= 0 || self.talk.name.is_none() { return; }
+        let c = Clock::now();
+        let day = |ms: i64| { use chrono::TimeZone; chrono::Local.timestamp_millis_opt(ms).single().map(|d| d.date_naive()) };
+        let (Some(a), Some(b)) = (day(self.since_ms), day(c.ms)) else { return };
+        let n = (b - a).num_days();
+        let years = if n > 0 && n % 365 == 0 { n / 365 } else { 0 };
+        let key = c.date_key();
+        if self.talk.mem.str("milestone") == key || (years == 0 && !MILESTONES.contains(&n)) { return; }
+        if self.busy || self.dragging || self.activity.is_some() || self.talk.chain_on() { return; }   // tried again in a minute
+        self.talk.mem.set_str("milestone", key);
+        self.talk.mood.add(10.0, c.ms);
+        if !self.prop_show(rig, &["stand_casual_clap", "stand_casual_confetti", "stand_casual_gift_give"]) { self.play(rig, "stand_pajamas_magic_cast"); }
+        let text = if years > 0 { self.talk.lines.by_id.get(&2051273).map(|l| l.text.replace("{years}", &years.to_string())) } else { None }
+            .unwrap_or_else(|| if n == 7 { self.talk.tr("milestone.week") } else { i18n::t(&self.talk.lang, "milestone.days", &[("n", &n.to_string())]) });
+        self.talk.show(&text, 8000.0);
     }
 
     /// life.js pullChair: summons the sofa and sits 20-60 s.
@@ -1295,5 +1359,20 @@ mod tests {
         assert!(cards.iter().filter(|c| c.starts_with("buttons")).count() >= 5, "confirm, gender, three questions");
         assert_eq!(rig.outfit.name, "pajamas");
         assert!(shows.len() > 5);
+        // dessert with its prop skin; skins back after; a 7-day milestone: confetti and her line
+        rig.apply_outfit(&CASUAL);
+        pet.idle(&mut rig);
+        assert!(pet.prop_show(&mut rig, &["stand_casual_dessert_up", "stand_casual_dessert_idle"]));
+        assert_eq!(rig.props, ["default/cake"]);
+        for _ in 0..1200 { step(&mut pet, &mut rig, 1, (0, 0)); if !pet.busy { break; } }
+        assert!(rig.props.is_empty());
+        assert_eq!(rig.current(T_BODY).unwrap().1, CASUAL.idle);
+        pet.talk.name = Some("Mira".into());
+        pet.since_ms = Clock::now().ms - 7 * 86_400_000;
+        pet.talk.mem.set_str("milestone", String::new());
+        pet.milestone_at = pet.t;
+        step(&mut pet, &mut rig, 2, (0, 0));
+        assert_eq!(rig.current(T_BODY).unwrap().1, "stand_casual_clap");
+        assert!(pet.talk.bubble().is_some_and(|(t, _)| !t.is_empty()), "milestone line");
     }
 }

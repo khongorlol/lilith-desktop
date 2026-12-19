@@ -317,6 +317,11 @@ pub fn run() -> std::result::Result<(), String> {
     let arg = |name: &str| std::env::args().skip_while(|a| a != name).nth(1);
     crate::setup::migrate(&crate::menu::dir());   // first 2.0 start: take over 1.0.x settings and your day (copied)
     let mut settings = crate::menu::load();
+    if settings.get("since").and_then(|v| v.as_f64()).is_none() {   // her days together count from here (main.js since)
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        crate::menu::set_value("since", now.into());
+        settings = crate::menu::get();
+    }
     if !crate::setup::prepare_rip(&rip_dir()) { return Ok(()); }   // first run: her files from your game, once
     if let Some(d) = arg("--display") { settings.insert("display".into(), d.into()); }   // this run only, not saved
     let quality = match arg("--quality").as_deref() { Some("high") => 1, Some("low") => -1, Some(_) => 0, None => quality_of(&settings) };
@@ -514,6 +519,8 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         pet.talk.name = profile.as_ref().map(|p| p.name.clone());
         pet.adult = profile.as_ref().is_none_or(|p| p.age.is_none_or(|a| a >= 18));
         pet.talk.adult = pet.adult;
+        pet.birthday = profile.as_ref().and_then(|p| p.birthday.clone());
+        pet.since_ms = set.get("since").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
         let top = if flag(set, "alwaysOnTop") { HWND_TOPMOST } else { HWND_NOTOPMOST };
         unsafe { let _ = SetWindowPos(hwnd, Some(top), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
     };
