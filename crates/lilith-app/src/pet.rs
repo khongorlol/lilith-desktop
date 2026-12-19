@@ -141,6 +141,8 @@ pub struct Pet {
     /// Spotify (music.rs): playing now, and Listen along (comments on your songs in her own lines).
     pub music_on: bool,
     pub listen: bool,
+    /// The right-click bar is open: she holds still under it (pet.js idle waits while #bar shows).
+    pub bar_open: bool,
     music_talk_at: f64,
     last_song: String,
 }
@@ -157,7 +159,7 @@ impl Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None, props_q: vec![], snack_day: String::new(), birthday: None, since_ms: 0, milestone_at: 20.0, music_on: false, listen: false, music_talk_at: -1e9, last_song: String::new() }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None, props_q: vec![], snack_day: String::new(), birthday: None, since_ms: 0, milestone_at: 20.0, music_on: false, listen: false, bar_open: false, music_talk_at: -1e9, last_song: String::new() }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -673,7 +675,7 @@ impl Pet {
             if let Some((e, _)) = self.then.as_ref().filter(|t| matches!(t.1, Then::Sway)).map(|t| (t.0, ())) { rig.rewind(e, if std::ptr::eq(rig.outfit, &CASUAL) { 0.47 } else { 0.0 }); }
         }
         self.activity_tick(rig);
-        if !self.busy && !self.dragging && !self.falling && self.down.is_none() && !self.sulking && !self.dozing && !self.talk.chain_on() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
+        if !self.busy && !self.bar_open && !self.dragging && !self.falling && self.down.is_none() && !self.sulking && !self.dozing && !self.talk.chain_on() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
         act
     }
 

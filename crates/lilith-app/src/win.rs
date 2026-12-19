@@ -297,7 +297,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let dpi = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
             let y = (r.top + s.head_y.load(SeqCst) - (10.0 * dpi) as i32).max(r.top + (40.0 * dpi) as i32);
             crate::bar::toggle((r.left + r.right) / 2, y, dpi, move |a| match a {
-                "settings" => menu_at(hwnd),
                 m if m.starts_with("music-") => music(&m[6..]),
                 a => launch(a),
             });
@@ -410,6 +409,13 @@ fn rip_dir() -> std::path::PathBuf {
 
 pub fn run() -> std::result::Result<(), String> {
     std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
+    if std::env::args().any(|a| a == "--bar-preview") {   // test aid: the bar at (-1000, 300) on screen for 5 s, never focused
+        crate::bar::toggle(-1000, 300, 1.0, |_| {});
+        let t = Instant::now();
+        let mut m = MSG::default();
+        while t.elapsed().as_secs() < 5 { unsafe { while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { let _ = TranslateMessage(&m); DispatchMessageW(&m); } } std::thread::sleep(std::time::Duration::from_millis(30)); }
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--find-game") {   // test aid: the first-run game search, no UI
         let g = lilith_core::firstrun::find_game(std::env::var_os("LILITH_GAME").map(std::path::PathBuf::from).as_deref(), None, &lilith_core::firstrun::steam_roots());
         log(&format!("find-game: {:?}, rip missing {:?}", g, lilith_core::firstrun::rip_missing(&rip_dir())));
@@ -850,6 +856,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             note_file(&s.files, &evt);
             if tuck_anim.is_none() { pet.on_claude(&mut rig, &evt); }
         }
+        pet.bar_open = crate::bar::BAR_TOP.load(SeqCst) != i32::MAX;
         if let pet::Act::StartDrag { grab } = pet.tick(&mut rig, &view, (cur.x, cur.y), dt) {
             if fall.take().is_some() { pet.caught(); }   // caught mid-fall
             s.grab_x.store(grab.0, SeqCst);
@@ -1040,7 +1047,9 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         s.head_y.store((h as f64 / 2.0 - (top - cy) / zoom) as i32, SeqCst);
         if let Some((text, opacity)) = pet.talk.bubble() {
             // bottom edge 10 px above the top of her hair (pet.js layoutUi)
-            let bottom = (h as f64 / 2.0 - (top - cy) / zoom - 10.0 * dpi) as f32;
+            let bar = crate::bar::BAR_TOP.load(SeqCst);
+            let under = if bar == i32::MAX { f64::MAX } else { (bar - s.win_y.load(SeqCst)) as f64 - 3.0 * dpi };   // above the open bar
+            let bottom = (h as f64 / 2.0 - (top - cy) / zoom - 10.0 * dpi).min(under) as f32;
             if let Err(e) = gfx.bubble(&crate::gfx::Bubble { text, bottom, opacity, dpi: dpi as f32 }) { log(&format!("bubble: {e}")); }
         }
         gfx.present().map_err(|e| format!("present: {e}"))?;
