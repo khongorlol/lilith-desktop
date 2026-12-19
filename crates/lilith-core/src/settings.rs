@@ -9,6 +9,8 @@ pub type Settings = Map<String, Value>;
 
 pub const SIZES: &[(&str, f64)] = &[("mini", 0.25), ("small", 0.45), ("medium", 0.65), ("large", 0.85)];
 pub const ASPECT: f64 = 0.6;
+pub const SIZE_MIN: f64 = 0.2;
+pub const SIZE_MAX: f64 = 0.75;   // her window is 1.3 x her height: past ~0.77 it stops growing
 pub const SIDE: f64 = 2.4;
 pub const HEAD: f64 = 1.3;
 pub const PEEK: f64 = 0.35;
@@ -26,7 +28,7 @@ pub fn defaults() -> Settings {
     let Value::Object(m) = json!({ "aiSpeech": false, "aiSpeechDevice": "auto", "aiVoiceEn": 0, "aiVoiceZh": 43, "aiSpeechSpeed": 1,
         "display": "primary", "size": "small", "alwaysOnTop": true, "pos": null, "voice": "jp", "dayCycle": true, "profile": null,
         "lang": null, "listen": false, "quality": "auto", "appAware": true, "chatter": "normal", "clockClothes": true,
-        "hideFullscreen": true, "claudeHook": true, "since": 0, "volume": 100 }) else { unreachable!() };
+        "hideFullscreen": true, "claudeHook": true, "since": 0, "volume": 100, "sizeFrac": 0 }) else { unreachable!() };
     m
 }
 
@@ -166,7 +168,9 @@ pub fn display_choice(s: &Settings) -> String {
 pub fn layout<'a>(displays: &'a [Display], primary_id: &str, s: &Settings) -> (&'a Display, Rect) {
     let d = pick_display(displays, primary_id, &display_choice(s));
     let wa = d.work_area;
-    let frac = s.get("size").and_then(Value::as_str).and_then(|k| SIZES.iter().find(|(n, _)| *n == k)).map_or(0.45, |(_, f)| *f);
+    let preset = s.get("size").and_then(Value::as_str).and_then(|k| SIZES.iter().find(|(n, _)| *n == k)).map_or(0.45, |(_, f)| *f);
+    // sizeFrac: the scroll wheel's continuous size (fraction of the work-area height); 0 = the preset
+    let frac = s.get("sizeFrac").and_then(Value::as_f64).filter(|f| (SIZE_MIN..=SIZE_MAX).contains(f)).unwrap_or(preset);
     let her = js_round(wa.height * frac);
     let h = js_round(her * HEAD).min(wa.height);
     let w = js_round(her * ASPECT * SIDE).min(wa.width);

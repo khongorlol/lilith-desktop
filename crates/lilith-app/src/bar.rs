@@ -181,3 +181,14 @@ pub fn toggle(x: i32, y: i32, dpi: f64, on: impl Fn(&'static str) + 'static) {
         let _ = SetForegroundWindow(f);   // you right-clicked her: closes when you click elsewhere
     }
 }
+
+/// Keep the open bar above her head while she scales (bottom centre at x, y).
+pub fn follow(x: i32, y: i32) {
+    let h = HWND(WIN.get() as _);
+    if WIN.get() == 0 { return; }
+    let mut r = RECT::default();
+    unsafe { let _ = GetWindowRect(h, &mut r); }
+    let (ww, hh) = (r.right - r.left, r.bottom - r.top);
+    unsafe { let _ = SetWindowPos(h, None, x - ww / 2, y - hh, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+    BAR_TOP.store(y - hh, SeqCst);
+}

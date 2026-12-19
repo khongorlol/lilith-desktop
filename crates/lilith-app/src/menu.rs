@@ -108,7 +108,7 @@ const VOICES: [&str; 3] = ["jp", "cn", "off"];
 const CHATTERS: [&str; 3] = ["chatty", "normal", "quiet"];
 
 /// What a menu pick asks of the app.
-pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload, Setup, Launch(&'static str), File(usize), CopyLog, Hook(bool), Panel, CcDir(String), CcPick, CcNew, Update, Demo(&'static str) }
+pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload, Setup, Launch(&'static str), File(usize), CopyLog, Hook(bool), Panel, CcDir(String), CcPick, CcNew, Update, Demo(&'static str), Resize }
 
 const OPEN: [(&str, &str); 4] = [("claude", "m.claudeCli"), ("chatgpt", "m.codexCli"), ("claude-web", "m.claudeWeb"), ("chatgpt-web", "m.gptWeb")];
 
@@ -242,7 +242,7 @@ fn pick(cmd: usize, s: &Settings) -> Pick {
         ID_RESET => { set("pos", Value::Null); Pick::Relayout }
         ID_FILE => { unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(file().as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); } Pick::None }
         c if (ID_FLAG..ID_FLAG + FLAGS.len()).contains(&c) => { let k = FLAGS[c - ID_FLAG].0; set(k, (!flag(s, k)).into()); Pick::None }
-        c if (ID_SIZE..ID_SIZE + cfg::SIZES.len()).contains(&c) => { set("size", cfg::SIZES[c - ID_SIZE].0.into()); Pick::Reload }
+        c if (ID_SIZE..ID_SIZE + cfg::SIZES.len()).contains(&c) => { set("sizeFrac", 0.into()); set("size", cfg::SIZES[c - ID_SIZE].0.into()); Pick::Resize }
         ID_SCREEN => { set("display", "primary".into()); set("pos", Value::Null); Pick::Reload }
         c if c == ID_SCREEN + 1 => { set("display", "largest".into()); set("pos", Value::Null); Pick::Reload }
         c if (ID_SCREEN + 10..ID_SCREEN + 100).contains(&c) => { set("display", (c - ID_SCREEN - 10).to_string().into()); set("pos", Value::Null); Pick::Reload }

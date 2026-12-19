@@ -88,3 +88,11 @@ pub fn show(x: i32, y: i32, dpi: f64, label: &str, frac: f32) {
         SetTimer(Some(h), HIDE_TIMER, 1200, None);
     }
 }
+
+/// Keep a showing pill above her head while she scales (bottom centre at x, y).
+pub fn follow(x: i32, y: i32) {
+    let h = HWND(WIN.get() as _);
+    if WIN.get() == 0 || !unsafe { IsWindowVisible(h) }.as_bool() { return; }
+    let mut r = RECT::default();
+    unsafe { let _ = GetWindowRect(h, &mut r); let _ = SetWindowPos(h, None, x - (r.right - r.left) / 2, y - (r.bottom - r.top), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+}

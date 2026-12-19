@@ -200,6 +200,8 @@ pub struct Rig {
     pub seat_shift: f32,
     /// Window px of extra headroom above her while sitting / lying on a window (her scale stays).
     pub head_up: f64,
+    /// Visual size / window size while a resize animates (1 = fills the window); her feet stay on the window's bottom.
+    pub vis: f64,
     held: bool,
 }
 
@@ -271,7 +273,7 @@ impl Rig {
         let (own_eyes, arm_slots, lend, with_audio) = unsafe { rig_tables(data.c_ptr()) };
         let probe = unsafe { spSkeleton_create(data.c_ptr()) };
         let mut rig = Rig { ctl, pages, paths, k, _atlas: atlas, data, outfit: &CASUAL, bedding: false, worn: None, lend, own_eyes, arm_slots,
-            arm_start: HashMap::new(), probe, starts, sounds, cues, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0, tuck_right: false, props: vec![], frame: None, seat_shift: 0.0, head_up: 0.0, held: false };
+            arm_start: HashMap::new(), probe, starts, sounds, cues, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0, tuck_right: false, props: vec![], frame: None, seat_shift: 0.0, head_up: 0.0, vis: 1.0, held: false };
         rig.apply_outfit(&CASUAL);
         rig.idle();
         rig.load_pages(&rig.pages_for(&CASUAL))?;
@@ -287,6 +289,14 @@ impl Rig {
         }
         out
     }
+
+    /// The loaded pages' files and the box-filter step for a new texture scale (decoded off the render thread).
+    pub fn page_job(&self, scale: f64) -> (u32, Vec<(usize, PathBuf)>) {
+        let k = (-scale.log2()).round().max(0.0) as u32;
+        (k, self.pages.iter().enumerate().filter(|(_, p)| p.is_some()).map(|(i, _)| (i, self.paths[i].clone())).collect())
+    }
+    /// Pages from page_job: later page loads (outfit changes) use the new step too.
+    pub fn swap_page(&mut self, k: u32, i: usize, p: Page) { self.k = k; self.pages[i] = Some(p); }
 
     /// Decode the given pages in parallel (those not loaded yet). New ones come back with `rgba` set for upload.
     pub fn load_pages(&mut self, want: &std::collections::BTreeSet<usize>) -> Result<Vec<usize>, String> {
@@ -526,7 +536,7 @@ impl Rig {
     pub fn camera(&self, w: f64, h: f64) -> (f64, f64, f64) {
         let d = &self.data;
         let [fx, fy, fw, fh] = self.frame.unwrap_or([d.x(), d.y(), d.width(), d.height()]).map(|v| v as f64);
-        let zoom = (fw / w).max(fh * HEAD / (h - self.head_up)) * 1.04;   // sitting headroom doesn't rescale her
+        let zoom = (fw / (w * self.vis)).max(fh * HEAD / (h * self.vis - self.head_up)) * 1.04;   // sitting headroom doesn't rescale her
         let sx = self.ctl.skeleton.scale_x() as f64;
         (zoom, sx * (fx + fw / 2.0), fy + h * zoom / 2.0 - self.seat_shift as f64)
     }

@@ -19,6 +19,7 @@ const WM_APP_HOVER: u32 = WM_APP + 1;
 const WM_APP_FATAL: u32 = WM_APP + 2;
 const WM_APP_CARD: u32 = WM_APP + 5;
 const WM_APP_PANEL: u32 = WM_APP + 6;
+const WM_APP_FOLLOW: u32 = WM_APP + 7;   // render thread -> UI: she is scaling, move the bar / pill with her head
 const HOTKEY_TUCK: i32 = 1;
 const HOTKEY_TALK: i32 = 2;
 const HOTKEY_CLAUDE: i32 = 3;
@@ -27,6 +28,7 @@ const TUCK_MOVE: f64 = 0.42;
 
 /// State shared between the UI and render threads (physical pixels).
 struct Shared {
+    size_req: AtomicBool,   // a new size in the settings: the render thread animates to it
     hwnd: AtomicU32,   // HWND fits 32 bits on Win64 (handles are 32-bit significant)
     win_x: AtomicI32,
     win_y: AtomicI32,
@@ -143,7 +145,8 @@ fn initial_bounds(settings: &lilith_core::settings::Settings) -> (RECT, RECT, f6
     let m = &mons[d.id.parse::<usize>().unwrap()];
     let px = |v: f64, o: f64, p: i32| p + ((v - o) * m.scale).round() as i32;
     let r = RECT { left: px(b.x, d.work_area.x, m.work.left), top: px(b.y, d.work_area.y, m.work.top), right: 0, bottom: 0 };
-    let r = RECT { right: r.left + (b.width * m.scale).round() as i32, bottom: r.top + (b.height * m.scale).round() as i32, ..r };
+    // even width at every size: her centre (window centre) sits on the same pixel before and after a resize
+    let r = RECT { right: r.left + 2 * (b.width * m.scale / 2.0).round() as i32, bottom: r.top + (b.height * m.scale).round() as i32, ..r };
     (r, m.work, m.scale)
 }
 
@@ -187,6 +190,7 @@ fn menu_at(hwnd: HWND) {
         Pick::Quit => unsafe { let _ = DestroyWindow(hwnd); },
         Pick::Tuck => s.input.lock().unwrap().push(pet::Input::Sys("tuck")),
         Pick::Demo(k) => s.input.lock().unwrap().push(pet::Input::Sys(k)),
+        Pick::Resize => s.size_req.store(true, SeqCst),
         Pick::Setup => s.input.lock().unwrap().push(pet::Input::Sys("setup")),
         Pick::Talk => open_chat(hwnd, ""),
         Pick::StopClaude => s.stop_drive.store(true, SeqCst),
@@ -314,8 +318,6 @@ fn open_chat(hwnd: HWND, initial: &str) {
 }
 fn s_input(ev: &'static str) { shared().input.lock().unwrap().push(pet::Input::Sys(ev)); }
 
-const SIZE_TIMER: usize = 7;
-
 /// Wheel over her (pet.js has none; asked for in 2.0): volume in 5 % steps, or Ctrl: the next / previous size.
 fn wheel(hwnd: HWND, notches: i32, ctrl: bool) {
     use lilith_core::settings::SIZES;
@@ -323,48 +325,38 @@ fn wheel(hwnd: HWND, notches: i32, ctrl: bool) {
     let lang = crate::menu::str_of(&set, "lang");
     let t = |k: &str| lilith_life::i18n::t(&lang, k, &[]);
     let (label, frac) = if ctrl {
-        let cur = SIZES.iter().position(|(k, _)| *k == crate::menu::str_of(&set, "size")).unwrap_or(1) as i32;
-        let i = (cur + notches).clamp(0, SIZES.len() as i32 - 1) as usize;
-        if i as i32 != cur {
-            crate::menu::set_value("size", SIZES[i].0.into());
-            unsafe { SetTimer(Some(hwnd), SIZE_TIMER, 350, None); }   // the reload waits until you stop scrolling
+        use lilith_core::settings::{SIZE_MAX, SIZE_MIN};
+        let preset = SIZES.iter().find(|(k, _)| *k == crate::menu::str_of(&set, "size")).map_or(0.45, |(_, f)| *f);
+        let cur = set.get("sizeFrac").and_then(|v| v.as_f64()).filter(|f| (SIZE_MIN..=SIZE_MAX).contains(f)).unwrap_or(preset);
+        let f = (cur * 1.08f64.powi(notches)).clamp(SIZE_MIN, SIZE_MAX);   // 8 % a notch: continuous, same feel at any size
+        let f = (f * 1000.0).round() / 1000.0;
+        if f != cur {
+            crate::menu::set_value("sizeFrac", f.into());
+            let near = SIZES.iter().min_by(|a, b| (a.1 - f).abs().total_cmp(&(b.1 - f).abs())).unwrap().0;   // the tray's radio item
+            crate::menu::set_value("size", near.into());
+            shared().size_req.store(true, SeqCst);
         }
-        (format!("{}: {}", t("m.size"), t(&format!("size.{}", SIZES[i].0))), (i + 1) as f32 / SIZES.len() as f32)
+        (format!("{} {}%", t("m.size"), (f * 100.0).round()), ((f - SIZE_MIN) / (SIZE_MAX - SIZE_MIN)) as f32)
     } else {
         let v = (volume_of(&set) as i32 + 5 * notches).clamp(0, 100);
         crate::menu::set_value("volume", v.into());
         (if v == 0 { format!("{}: {}", t("m.voice"), t("v.off")) } else { format!("{} {v}%", t("m.voice")) }, v as f32 / 100.0)
     };
+    let (x, y, dpi) = above_head(hwnd);
+    crate::level::show(x, y.min(crate::bar::BAR_TOP.load(SeqCst)), dpi, &label, frac);
+}
+
+/// Where the bar and the pill sit: centred over her, bottom 10 px above her hair (physical px), and the dpi scale.
+fn above_head(hwnd: HWND) -> (i32, i32, f64) {
     let mut r = RECT::default();
     unsafe { let _ = GetWindowRect(hwnd, &mut r); }
     let dpi = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
-    let s = shared();
-    let y = (r.top + s.head_y.load(SeqCst) - (10.0 * dpi) as i32).max(r.top + (40.0 * dpi) as i32).min(crate::bar::BAR_TOP.load(SeqCst));
-    crate::level::show((r.left + r.right) / 2, y, dpi, &label, frac);
+    let y = (r.top + shared().head_y.load(SeqCst) - (10.0 * dpi) as i32).max(r.top + (40.0 * dpi) as i32);
+    ((r.left + r.right) / 2, y, dpi)
 }
 
 /// Settings "volume" 0..100 (100 when missing).
 fn volume_of(set: &lilith_core::settings::Settings) -> u32 { set.get("volume").and_then(|v| v.as_f64()).unwrap_or(100.0).clamp(0.0, 100.0) as u32 }
-
-/// A new size from the wheel: the window resizes around her feet (bottom centre stays), then she reloads at that size.
-fn resize_kept(hwnd: HWND) {
-    let s = shared();
-    let set = crate::menu::get();
-    let (b, work, _) = initial_bounds(&set);
-    let mut r = RECT::default();
-    unsafe { let _ = GetWindowRect(hwnd, &mut r); }
-    let (w, h) = (b.right - b.left, b.bottom - b.top);
-    if (w, h) == (r.right - r.left, r.bottom - r.top) { return; }
-    let wa = work_area_at(hwnd);   // the screen she is on now, not the settings' display
-    let x = ((r.left + r.right) / 2 - w / 2).clamp(wa.left - w / 2, wa.right - w / 2);
-    let y = (r.bottom - h).max(wa.top);
-    *s.work_area.lock().unwrap() = work;
-    unsafe { let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE); }
-    s.win_x.store(x, SeqCst);
-    s.win_y.store(y, SeqCst);
-    log(&format!("size {} -> {w}x{h} at {x},{y}", crate::menu::str_of(&set, "size")));
-    s.reload.store(true, SeqCst);
-}
 
 fn set_click_through(hwnd: HWND, through: bool) {
     unsafe {
@@ -418,7 +410,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if notches != 0 && !s.tucked.load(SeqCst) { wheel(hwnd, notches, wp.0 & 0x0008 != 0); }
             LRESULT(0)
         }
-        WM_TIMER if wp.0 == SIZE_TIMER => { unsafe { let _ = KillTimer(Some(hwnd), SIZE_TIMER); } resize_kept(hwnd); LRESULT(0) }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_TUCK => { s.input.lock().unwrap().push(pet::Input::Sys("tuck")); LRESULT(0) }
         WM_APP_HOVER => { if !PRESSED.get() { set_click_through(hwnd, wp.0 == 0); } LRESULT(0) }
         WM_APP_CARD => {   // the first-run card: show the one the render thread asked for, or close it
@@ -431,6 +422,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 None => crate::cardbox::close(),
             }
+            LRESULT(0)
+        }
+        WM_APP_FOLLOW => {
+            let (x, y, _) = above_head(hwnd);
+            crate::level::follow(x, y.min(crate::bar::BAR_TOP.load(SeqCst)));
+            crate::bar::follow(x, y);
             LRESULT(0)
         }
         WM_APP_PANEL => { let t = std::mem::take(&mut s.panel.lock().unwrap().1); crate::panel::append(&t); LRESULT(0) }
@@ -573,7 +570,7 @@ pub fn run() -> std::result::Result<(), String> {
     let (hook_tx, hook_rx) = std::sync::mpsc::channel();
     let port = lilith_core::receiver::port_from_env();
     match lilith_core::receiver::start(port, hook_tx) { Ok(a) => log(&format!("hooks on {a}")), Err(e) => log(&format!("hook port {port} busy: {e}")) }
-    let s = Arc::new(Shared { hooks: Mutex::new(hook_rx), chat_in: Mutex::new(Vec::new()), card: Mutex::new(None), files: Mutex::new((Vec::new(), String::new())), say: Mutex::new(Vec::new()), driving: AtomicBool::new(false), stop_drive: AtomicBool::new(false), hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
+    let s = Arc::new(Shared { size_req: AtomicBool::new(false), hooks: Mutex::new(hook_rx), chat_in: Mutex::new(Vec::new()), card: Mutex::new(None), files: Mutex::new((Vec::new(), String::new())), say: Mutex::new(Vec::new()), driving: AtomicBool::new(false), stop_drive: AtomicBool::new(false), hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
         input: Mutex::new(Vec::new()), quit: AtomicBool::new(false), hover: AtomicBool::new(false), tucked: AtomicBool::new(false), pajamas: AtomicBool::new(false), reload: AtomicBool::new(false),
         work_area: Mutex::new(work), error: Mutex::new(None), head_y: AtomicI32::new(0), panel: Mutex::new((String::new(), String::new())), music: crate::music::watch() });
     let _ = SHARED.set(s.clone());
@@ -685,8 +682,8 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let mut r = RECT::default();
     unsafe { let _ = GetWindowRect(hwnd, &mut r); }
     let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
-    let (mut w, normal_w) = (w, w);
-    let (mut h, normal_h) = (h, h);
+    let (mut w, mut normal_w) = (w, w);
+    let (mut h, mut normal_h) = (h, h);
     let mut normal_rect: Option<RECT> = None;   // the standing window while a wide pose (sofa, bed) is framed
     let mut act_tuck_at = std::env::args().collect::<Vec<_>>().windows(2).any(|a| a[0] == "--act" && a[1] == "tuck").then(Instant::now);
     let mut desk_check = Some(Instant::now());   // setup.js: 15 s in, did your desktop change a lot?
@@ -698,9 +695,10 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let mut spark_rng = lilith_life::Rng(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64) | 1);
     let (mut sit_px, mut sit_up) = (0i32, 0i32);   // sitting / lying on an edge: window px below the ledge, px of headroom added on top
     let t0 = Instant::now();
-    let scale_tex = rig::texture_scale(h as f64, QUALITY.load(SeqCst));
+    let mut scale_tex = rig::texture_scale(h as f64, QUALITY.load(SeqCst));
     let mut rig = rig::Rig::load(&rip_dir(), scale_tex)?;
     let mut gfx = Gfx::new(hwnd, w, h).map_err(|e| format!("Direct3D: {e}"))?;
+    { let wa = work_area_at(hwnd); gfx.reserve((wa.right - wa.left) as u32, (wa.bottom - wa.top) as u32).map_err(|e| format!("Direct3D: {e}"))?; }   // resizes then never reallocate
     let n = upload(&mut gfx, &mut rig)?;
     log(&format!("loaded {n}/{} pages at {}% in {} ms", rig.pages.len(), scale_tex * 100.0, t0.elapsed().as_millis()));
 
@@ -708,6 +706,17 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let mut last = Instant::now();
     let mut prev_pos = (s.win_x.load(SeqCst), s.win_y.load(SeqCst));
     let mut fall: Option<(motion::Fall, i32, Option<u64>)> = None;
+    // resize (wheel / tray size): (visual height px, its velocity, target w, h). The window grows once at the start and
+    // shrinks once at the end; in between she scales on the GPU (rig.vis) with her feet on the window's bottom centre.
+    let mut grow: Option<(f64, f64, u32, u32)> = None;
+    let mut move_at_present: Option<(i32, i32, i32, i32)> = None;   // a resize's SetWindowPos, made right before its frame shows
+    let mut size_want = false;
+    let mut follow_n = 0u8;
+    // test aid --snap <dir>: her setup pose written as PNG 3 s after start and after each resize settles (sharpness checks)
+    let snap_dir = std::env::args().collect::<Vec<_>>().windows(2).find(|a| a[0] == "--snap").map(|a| std::path::PathBuf::from(&a[1]));
+    let (mut snap_at, mut snap_settled, mut snap_pose, mut snap_n) = (Some(Instant::now()), false, false, 0u32);
+    let mut grow_stats: Option<((f64, f64), f64, f64, u32)> = None;   // feet at the start (screen px), worst drift, worst frame, frames   // frames left to keep the bar / pill on her head after a resize settles (head_y lags a frame)
+    let mut tex_rx: Option<std::sync::mpsc::Receiver<(u32, usize, rig::Page)>> = None;   // sharper / lighter pages, decoded off-thread
     let mut perch: Option<(u64, i32)> = None;   // window id she stands on, her x offset from its left edge
     let mut wins: Vec<lilith_core::settings::WinRect> = vec![];
     let mut drop_now = false;
@@ -1058,7 +1067,88 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         if desk_check.is_some_and(|t| t.elapsed().as_secs() >= 15) && !pet.setup_on() { desk_check = None; if set.get("profile").is_some_and(|p| !p.is_null()) { if let Some(n) = desk_count() { pet.desk_changed(&rip_dir(), n); } } }
         if let Some(l) = pet.lang_out.take() { crate::menu::set_value("lang", l.into()); }   // setup's language step: lines reload on the settings change
         if let Some(p) = pet.profile_out.take() { crate::menu::set_value("profile", p); log("profile saved"); }
+        // resize: stand up first (sofa, bed, sitting on an edge change the window themselves), wait out drags, falls, tucks
+        if s.size_req.swap(false, SeqCst) { size_want = true; }
+        if size_want && !pet.tucked && tuck_anim.is_none() && !s.dragging.load(SeqCst) && fall.is_none() {
+            let seated = matches!(pet.activity, Some(pet::Activity::Chair | pet::Activity::Sleep | pet::Activity::Waking | pet::Activity::Sit | pet::Activity::Lie));
+            if rig.frame.is_some() || sit_px != 0 || sit_up != 0 || seated { pet.end_activity(&mut rig); }
+            else if !pet.frame_dirty && pet.sit_req.is_none() {
+                size_want = false;
+                let (b, _, _) = initial_bounds(&set);
+                let (tw, th) = ((b.right - b.left) as u32, (b.bottom - b.top) as u32);
+                let (hv, v) = grow.map_or((h as f64, 0.0), |g| (g.0, g.1));
+                let (ww, wh) = (w.max(tw), h.max(th));
+                if (ww, wh) != (w, h) {   // bigger window first, invisibly: she keeps her drawn size (vis) in it
+                    let (x, y) = (s.win_x.load(SeqCst) + w as i32 / 2 - ww as i32 / 2, s.win_y.load(SeqCst) + h as i32 - wh as i32);
+                    move_at_present = Some((x, y, ww as i32, wh as i32));
+                    s.win_x.store(x, SeqCst);
+                    s.win_y.store(y, SeqCst);
+                    prev_pos = (x, y);
+                    (w, h) = (ww, wh);
+                    gfx.resize(w, h).map_err(|e| format!("resize: {e}"))?;
+                }
+                grow = Some((hv, v, tw, th));
+                let feet = (s.win_x.load(SeqCst) as f64 + w as f64 / 2.0, (s.win_y.load(SeqCst) + h as i32) as f64);
+                grow_stats = Some(grow_stats.map_or((feet, 0.0, 0.0, 0), |g| g));
+                rig.vis = hv / h as f64;
+                let want_tex = rig::texture_scale(th as f64, QUALITY.load(SeqCst));
+                if want_tex != scale_tex {   // new texture detail decodes while she scales; old pages show until each arrives
+                    scale_tex = want_tex;
+                    let (k, job) = rig.page_job(want_tex);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    tex_rx = Some(rx);
+                    std::thread::spawn(move || for (i, path) in job {
+                        let Ok(mut p) = rig::decode_scaled(&path, k) else { continue };
+                        if let Some(px) = p.rgba.take() { p.bc3 = Some(rig::to_bc3(&px, p.w, p.h)); }
+                        if tx.send((k, i, p)).is_err() { return; }
+                    });
+                }
+                log(&format!("size -> {tw}x{th} (window {w}x{h}, textures {}%)", scale_tex * 100.0));
+            }
+        }
+        if let Some(rx) = &tex_rx {   // a few pages a frame: one upload never takes a whole frame
+            let mut done = false;
+            for _ in 0..3 { match rx.try_recv() { Ok((k, i, p)) => rig.swap_page(k, i, p), Err(std::sync::mpsc::TryRecvError::Empty) => break, Err(_) => { done = true; break; } } }
+            upload(&mut gfx, &mut rig)?;
+            if done { tex_rx = None; }
+        }
+        if grow.is_some() && (rig.frame.is_some() || sit_px != 0 || sit_up != 0 || tuck_anim.is_some() || s.dragging.load(SeqCst) || fall.is_some()) {
+            // something else took the window over mid-resize: she shows at its size now, and the resize runs again afterwards
+            (grow, rig.vis, size_want) = (None, 1.0, true);
+        }
+        if let Some((hv, v, tw, th)) = grow.as_mut() {
+            // critically damped spring (no overshoot, ~0.35 s): x'' = w^2 (target - x) - 2 w x'
+            let (om, dts) = (16.0, dt.min(1.0 / 30.0));
+            *v += (om * om * (*th as f64 - *hv) - 2.0 * om * *v) * dts;
+            *hv += *v * dts;
+            rig.vis = *hv / h as f64;
+            follow_n = 3;
+            if let Some((f0, drift, worst_dt, n)) = grow_stats.as_mut() {   // where her feet are drawn: window bottom centre (camera)
+                let f = (s.win_x.load(SeqCst) as f64 + w as f64 / 2.0, (s.win_y.load(SeqCst) + h as i32) as f64);
+                *drift = drift.max((f.0 - f0.0).abs().max((f.1 - f0.1).abs()));
+                *worst_dt = worst_dt.max(dt);
+                *n += 1;
+            }
+            if (*th as f64 - *hv).abs() < 0.5 && v.abs() < 2.0 {   // settled: the window shrinks to her once, feet kept
+                let (tw, th) = (*tw, *th);
+                let (x, y) = (s.win_x.load(SeqCst) + w as i32 / 2 - tw as i32 / 2, s.win_y.load(SeqCst) + h as i32 - th as i32);
+                move_at_present = Some((x, y, tw as i32, th as i32));
+                s.win_x.store(x, SeqCst);
+                s.win_y.store(y, SeqCst);
+                prev_pos = (x, y);
+                (w, h, normal_w, normal_h) = (tw, th, tw, th);
+                gfx.resize(w, h).map_err(|e| format!("resize: {e}"))?;
+                rig.vis = 1.0;
+                grow = None;
+                snap_settled = true;
+                let f = (x as f64 + tw as f64 / 2.0, (y + th as i32) as f64);
+                let (f0, drift, worst_dt, n) = grow_stats.take().unwrap_or(((f.0, f.1), 0.0, 0.0, 0));
+                let drift = drift.max((f.0 - f0.0).abs().max((f.1 - f0.1).abs()));
+                log(&format!("size settled {tw}x{th} at {x},{y}: {n} frames, worst frame {:.1} ms, feet drift {drift:.1} px", worst_dt * 1000.0));
+            }
+        }
         // sofa / bed: a window sized to the pose, feet still on the floor; she vanishes for the jump (pet.js poof)
+        if follow_n > 0 { follow_n -= 1; unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_FOLLOW, WPARAM(0), LPARAM(0)); } }
         if std::mem::take(&mut pet.frame_dirty) && tuck_anim.is_none() {
             reframe(hwnd, s, &rig, &mut gfx, (&mut w, &mut h), &mut normal_rect, (normal_w, normal_h))?;
             perch = None;
@@ -1213,13 +1303,20 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             }
         }
 
+        let (zoom, cx, cy) = rig.camera(w as f64, h as f64);   // again: a resize this frame changed w, h or rig.vis
         // hair physics: this frame's window motion, no IPC
         let pos = (s.win_x.load(SeqCst), s.win_y.load(SeqCst));
         let (dx, dy) = motion::physics_delta(prev_pos, pos, dpi);
         prev_pos = pos;
         if dx != 0.0 || dy != 0.0 { rig.physics_translate(dx, dy, zoom); }
 
-        rig.update(dt as f32);
+        if snap_dir.is_some() && (snap_at.is_some_and(|t: Instant| t.elapsed().as_secs() >= 3) || snap_settled) && !pet.tucked {
+            (snap_at, snap_settled, snap_pose) = (None, false, true);
+            rig.ctl.animation_state.clear_tracks();
+            rig.ctl.skeleton.set_to_setup_pose();
+            rig.update(0.0);
+            rig.ctl.skeleton.update_world_transform(rusty_spine::Physics::Reset);   // hair at rest: snaps compare her size, not her sway
+        } else { rig.update(dt as f32); }
         let rs = rig.renderables();
 
         // click-through outside her opaque pixels
@@ -1241,6 +1338,13 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         }
 
         gfx.draw(&rs, (zoom, cx, cy), false, alpha).map_err(|e| format!("draw: {e}"))?;
+        if let Some(dir) = snap_dir.as_ref().filter(|_| snap_pose) {   // test aid: her setup pose, no bubble, as rendered
+            snap_pose = false;
+            let f = dir.join(format!("{w}x{h}-{}.png", if snap_n == 0 { "start" } else { "resized" }));
+            snap_n += 1;
+            match gfx.snapshot(&f) { Ok(()) => log(&format!("snap {}", f.display())), Err(e) => log(&format!("snap failed: {e}")) }
+            rig.idle();
+        }
         if std::mem::take(&mut burst_req) {
             let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
             for v in rs.iter().flat_map(|r| r.vertices.iter()) { x0 = x0.min(v[0]); x1 = x1.max(v[0]); y0 = y0.min(v[1]); y1 = y1.max(v[1]); }
@@ -1273,6 +1377,12 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             match gfx.bubble(&crate::gfx::Bubble { text, bottom, opacity, dpi: dpi as f32, chips: &chips, action }) { Ok(hit) => bubble_hit = Some(hit), Err(e) => log(&format!("bubble: {e}")) }
         }
         gfx.present().map_err(|e| format!("present: {e}"))?;
+        if let Some((x, y, ww, wh)) = move_at_present.take() {
+            // the window and the frame drawn for it must reach the same composition. With one frame queued, Present
+            // returns once the last frame is on screen, so this frame shows at the next refresh, as does a move made now.
+            // Moved before the frame, DWM showed the old frame in the new rect (she vanished for 2 refreshes at 144 fps).
+            unsafe { let _ = SetWindowPos(hwnd, None, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE); }
+        }
 
         frames += 1;
         if stat_t.elapsed().as_secs() >= 10 {

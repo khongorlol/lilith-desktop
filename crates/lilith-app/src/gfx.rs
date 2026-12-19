@@ -53,6 +53,7 @@ pub struct Gfx {
     raster: ID3D11RasterizerState,
     textures: Vec<Option<(ID3D11ShaderResourceView, [f32; 2])>>,
     pub size: (u32, u32),
+    buf: (u32, u32),   // the swap chain's buffers; size is the part drawn (the window), so most resizes allocate nothing
     d2d: ID2D1DeviceContext,
     d2d_target: Option<ID2D1Bitmap1>,
     dwrite: IDWriteFactory,
@@ -135,6 +136,9 @@ impl Gfx {
         }
         let (device, ctx) = (device.unwrap(), ctx.unwrap());
         let dxgi: IDXGIDevice = device.cast()?;
+        // one frame queued, not three: a frame shows at the next refresh, so a resize's SetWindowPos (made right before
+        // that present) and its frame reach the same composition, and a drag lags one frame less
+        unsafe { dxgi.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?; }
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: w, Height: h, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -175,7 +179,7 @@ impl Gfx {
         let d2d = unsafe { D2D1CreateDevice(&dxgi, None)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let mut g = Gfx { device, ctx, swap, rtv: None, _dcomp: dcomp, _target: target, _visual: visual, vs: vs.unwrap(), ps: ps.unwrap(), layout: layout.unwrap(),
-            cbuf, vbuf, ibuf, vcap, icap, blends, sampler: sampler.unwrap(), raster: raster.unwrap(), textures: vec![], size: (w, h),
+            cbuf, vbuf, ibuf, vcap, icap, blends, sampler: sampler.unwrap(), raster: raster.unwrap(), textures: vec![], size: (w, h), buf: (w, h),
             d2d, d2d_target: None, dwrite, fonts: None };
         g.make_rtv()?;
         Ok(g)
@@ -191,11 +195,25 @@ impl Gfx {
 
     pub fn resize(&mut self, w: u32, h: u32) -> Result<()> {
         if (w, h) == self.size || w == 0 || h == 0 { return Ok(()); }
-        self.rtv = None;
-        self.d2d_target = None;
-        unsafe { self.d2d.SetTarget(None); self.ctx.ClearState(); self.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?; }
+        if w > self.buf.0 || h > self.buf.1 {   // ResizeBuffers flushes the GPU (a dropped frame): only when it must grow
+            let b = (w.max(self.buf.0), h.max(self.buf.1));
+            self.rtv = None;
+            self.d2d_target = None;
+            unsafe { self.d2d.SetTarget(None); self.ctx.ClearState(); self.swap.ResizeBuffers(0, b.0, b.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?; }
+            self.buf = b;
+            self.make_rtv()?;
+        }
+        // no SetSourceSize: DComp stretched a smaller source region over the whole buffer (observed at 884x798 in a
+        // 1920x1032 buffer). She draws in the top-left w x h, the rest is cleared, and the window clips the visual.
         self.size = (w, h);
-        self.make_rtv()
+        Ok(())
+    }
+    /// Buffers big enough for any window up to w x h (the work area): later resizes only change the shown part.
+    pub fn reserve(&mut self, w: u32, h: u32) -> Result<()> {
+        let keep = self.size;
+        self.size = (0, 0);
+        self.resize(w.max(keep.0), h.max(keep.1))?;
+        self.resize(keep.0, keep.1)
     }
 
     /// Upload premultiplied RGBA (converted to BGRA in place) with a full mip chain generated on the GPU.
@@ -431,5 +449,36 @@ impl Gfx {
     }
 
     /// Present on vsync (blocks until the next vblank).
+    /// Test aid: the shown part of the back buffer (premultiplied BGRA) as a straight-alpha RGBA PNG.
+    pub fn snapshot(&self, path: &std::path::Path) -> std::result::Result<(), String> {
+        let (w, h) = self.size;
+        unsafe {
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(|e| e.to_string())?;
+            let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0 };
+            let mut st = None;
+            self.device.CreateTexture2D(&d, None, Some(&mut st)).map_err(|e| e.to_string())?;
+            let st = st.unwrap();
+            let bx = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+            self.ctx.CopySubresourceRegion(&st, 0, 0, 0, 0, &back, 0, Some(&bx));
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).map_err(|e| e.to_string())?;
+            let mut px = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h as usize {
+                let row = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), w as usize * 4);
+                for p in row.chunks_exact(4) {
+                    let a = p[3] as f32 / 255.0;
+                    let un = |c: u8| if a > 0.0 { (c as f32 / a).min(255.0) as u8 } else { 0 };
+                    px.extend([un(p[2]), un(p[1]), un(p[0]), p[3]]);
+                }
+            }
+            self.ctx.Unmap(&st, 0);
+            let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.write_header().and_then(|mut wr| wr.write_image_data(&px)).map_err(|e| e.to_string())
+        }
+    }
+
     pub fn present(&self) -> Result<()> { unsafe { self.swap.Present(1, DXGI_PRESENT(0)).ok() } }
 }
