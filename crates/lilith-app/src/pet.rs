@@ -93,6 +93,9 @@ pub struct Pet {
     claude_over: String,        // day keys: the late-work lines once a day each
     claude_late: String,
     streamed: String,           // the Ollama reply so far
+    day_q: Vec<(lilith_core::day::DayEvent, f64)>,   // your day (day.js), waiting for a good moment
+    day_talk_at: f64,
+    day_check_at: f64,
 }
 
 enum Later { Comeback(i64), AfternoonNap(i64) }
@@ -102,7 +105,7 @@ impl Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new() }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0 }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -395,6 +398,47 @@ impl Pet {
         if let Some(a) = a { self.play(rig, a); }
     }
 
+    /// alive.js onDay: 2/4/6 h in one app, no break for 2 h, no lunch: kept for a free moment (break and lunch soon).
+    pub fn day_event(&mut self, e: lilith_core::day::DayEvent) {
+        use lilith_core::day::DayEvent as D;
+        let soon = matches!(e, D::Break { .. } | D::Lunch);
+        self.day_q.push((e, self.t));
+        if soon { self.day_check_at = self.day_check_at.min(self.t + 3.0); }
+    }
+
+    fn say_day(&mut self, rig: &mut Rig) {
+        use lilith_core::day::DayEvent as D;
+        const BREAK_LINES: &[i64] = &[1000109, 1000057, 2100091];   // "You've been busy for a while now... how about a little break?"
+        const LUNCH_LINES: &[i64] = &[1000111, 1000055, 200395];    // "Don't forget to eat, okay~"
+        let t = self.t;
+        self.day_q.retain(|(_, at)| t - at < 2.0 * 3600.0);   // old news
+        if self.day_q.is_empty() || self.talk.chain_on() || self.busy || self.away_since.is_some() || t - self.day_talk_at < 600.0 { return; }
+        if self.dozing || self.sulking || self.tucked { return; }
+        let (e, _) = self.day_q.remove(0);
+        self.day_talk_at = t;
+        match e {
+            D::Break { .. } => { self.talk.say_line(Filter::Ids(BREAK_LINES)); }
+            D::Lunch => { self.talk.say_line(Filter::Ids(LUNCH_LINES)); }
+            D::Hours { app, h, since, .. } => {
+                let lang = self.talk.lang.clone();
+                let hs = h.to_string();
+                let text = match since {
+                    Some(hr) => {
+                        // shortcut: 12-hour clock for English, "H:00" elsewhere (1.0.3 uses Intl per language)
+                        let at = if lang == "en" { format!("{} {}", if hr % 12 == 0 { 12 } else { hr % 12 }, if hr < 12 { "AM" } else { "PM" }) } else { format!("{hr}:00") };
+                        i18n::t(&lang, "day.since", &[("app", &app), ("t", &at), ("h", &hs)])
+                    }
+                    None => i18n::t(&lang, "day.hours", &[("app", &app), ("h", &hs)]),
+                };
+                self.talk.show(&text, 7000.0);
+                if std::ptr::eq(rig.outfit, &CASUAL) && !self.dragging {
+                    let shows: Vec<&str> = SHOW_TALK.iter().copied().filter(|a| rig.has(a)).collect();
+                    if !shows.is_empty() { let a = self.pick(&shows); self.play(rig, a); }
+                }
+            }
+        }
+    }
+
     /// life.js walk: the rig's root motion moves the window (win.rs applies walk_step), 2.5-6.5 s.
     pub fn start_walk(&mut self, rig: &mut Rig, dir: i32) {
         self.busy = true;
@@ -506,6 +550,7 @@ impl Pet {
         for k in sounds { self.talk.sfx(&k); }
         let said = self.talk.tick(dt);
         self.apply(rig, said);
+        if self.t >= self.day_check_at { self.day_check_at = self.t + 60.0; self.say_day(rig); }
         if self.sulking && Clock::now().ms > self.talk.mood.sulk_until { self.end_sulk(rig, false); }
         self.look(rig, v, dt);
         if let Some((dir, left, carry)) = self.walk.as_mut() {
@@ -850,5 +895,11 @@ mod tests {
         pet.input(&mut rig, &v, Input::Up);
         step(&mut pet, &mut rig, 60, (0, 0));
         assert!(pet.talk.bubble().is_none_or(|(t, _)| t != "Claude needs your permission"));
+        // your day: 4 h in one app, said at the next free moment (checked once a minute)
+        step(&mut pet, &mut rig, 600, (0, 0));
+        pet.day_event(lilith_core::day::DayEvent::Hours { app: "Code".into(), kind: Some("coding".into()), h: 4, since: None });
+        let mut said = false;
+        for _ in 0..90 { step(&mut pet, &mut rig, 60, (0, 0)); if pet.talk.bubble().is_some_and(|(t, _)| t.contains("4 hours in Code")) { said = true; break; } }
+        assert!(said);
     }
 }

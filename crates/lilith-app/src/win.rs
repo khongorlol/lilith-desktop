@@ -432,6 +432,9 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let (chat_tx, chat_rx) = std::sync::mpsc::channel::<(u64, crate::chat::ChatEv)>();
     let model = Arc::new(Mutex::new(None::<String>));
     let mut last_hook: Option<Instant> = None;
+    let mut day = lilith_core::day::Day::new(data_dir.as_ref().map(|d| d.join("day.json")),
+        || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64));
+    let mut day_save_t = Instant::now();
     // Drive mode
     let mut drive: Option<crate::drive::Drive> = None;
     let (drive_tx, drive_rx) = std::sync::mpsc::channel::<crate::drive::DriveEv>();
@@ -463,7 +466,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let (mut auto_tucked, mut full_dismissed, mut fg_full) = (false, false, false);
     let mut alpha = 1f32;
     while !s.quit.load(SeqCst) {
-        if s.reload.load(SeqCst) { return Ok(true); }
+        if s.reload.load(SeqCst) { day.save(); return Ok(true); }
         let g = crate::menu::GEN.load(SeqCst);
         if g != gen {
             gen = g;
@@ -492,7 +495,15 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         let mut cur = POINT::default();
         unsafe { let _ = GetCursorPos(&mut cur); }
 
-        if sys_t.elapsed().as_secs() >= 15 { sys_t = Instant::now(); pet.sys_idle(&mut rig, idle_secs()); }
+        if sys_t.elapsed().as_secs() >= 15 {
+            sys_t = Instant::now();
+            let idle = idle_secs();
+            pet.sys_idle(&mut rig, idle);
+            // your day (day.js): app names and minutes only, never titles
+            let app = last_fg.as_ref().map(|f| f.exe.clone()).filter(|e| !e.is_empty());
+            for e in day.tick(lilith_core::day::Tick { app: app.as_deref(), kind: fg_kind, idle }) { if crate::menu::flag(&set, "appAware") { pet.day_event(e); } }
+            if day_save_t.elapsed().as_secs() >= 60 { day_save_t = Instant::now(); day.save(); }
+        }
         if clock_t.elapsed().as_secs() >= 30 { clock_t = Instant::now(); pet.check_clock(&mut rig, local_hour()); pet.check_period(&mut rig, local_hour()); pet.pillow_expired(&mut rig); }
         let inputs: Vec<pet::Input> = std::mem::take(&mut *s.input.lock().unwrap());
         for ev in inputs {
@@ -800,5 +811,6 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             stat_t = Instant::now();
         }
     }
+    day.save();
     Ok(false)
 }
