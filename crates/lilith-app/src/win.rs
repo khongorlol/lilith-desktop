@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_APP_HOVER: u32 = WM_APP + 1;
 const WM_APP_FATAL: u32 = WM_APP + 2;
 const HOTKEY_TUCK: i32 = 1;
+const HOTKEY_TALK: i32 = 2;
 const TUCK_FADE: f64 = 0.25;   // s: fade out, move the window at TUCK_MOVE, fade back in
 const TUCK_MOVE: f64 = 0.42;
 
@@ -35,6 +36,7 @@ struct Shared {
     tucked: AtomicBool,
     pajamas: AtomicBool,
     reload: AtomicBool,
+    chat_in: Mutex<Vec<String>>,   // lines typed in the chat box
     hooks: Mutex<std::sync::mpsc::Receiver<serde_json::Value>>,   // Claude Code hook events from the receiver thread   // size / screen / quality changed: the render thread starts over at the new window size
     work_area: Mutex<RECT>,
     error: Mutex<Option<String>>,
@@ -145,6 +147,7 @@ fn menu_at(hwnd: HWND) {
         Pick::None => {}
         Pick::Quit => unsafe { let _ = DestroyWindow(hwnd); },
         Pick::Tuck => s.input.lock().unwrap().push(pet::Input::Sys("tuck")),
+        Pick::Talk => open_chat(hwnd),
         Pick::Outfit(o) => s.input.lock().unwrap().push(pet::Input::Outfit(o)),
         p @ (Pick::Relayout | Pick::Reload) => {
             let force = matches!(p, Pick::Reload);
@@ -162,6 +165,16 @@ fn menu_at(hwnd: HWND) {
         }
     }
 }
+
+/// Ctrl+Alt+L / menu Talk: she comes out if tucked, says "Lilith~?", and the box opens under her head.
+fn open_chat(hwnd: HWND) {
+    s_input("chat-open");
+    let mut r = RECT::default();
+    unsafe { let _ = GetWindowRect(hwnd, &mut r); }
+    let dpi = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
+    crate::chatbox::open((r.left + r.right) / 2, r.top + (r.bottom - r.top) * 2 / 5, dpi, |text| shared().chat_in.lock().unwrap().push(text));
+}
+fn s_input(ev: &'static str) { shared().input.lock().unwrap().push(pet::Input::Sys(ev)); }
 
 fn set_click_through(hwnd: HWND, through: bool) {
     unsafe {
@@ -195,6 +208,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP { menu_at(hwnd); }
             LRESULT(0)
         }
+        WM_HOTKEY if wp.0 as i32 == HOTKEY_TALK => { open_chat(hwnd); LRESULT(0) }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_TUCK => { s.input.lock().unwrap().push(pet::Input::Sys("tuck")); LRESULT(0) }
         WM_APP_HOVER => { if !PRESSED.get() { set_click_through(hwnd, wp.0 == 0); } LRESULT(0) }
         WM_APP_FATAL => { unsafe { let _ = DestroyWindow(hwnd); } LRESULT(0) }
@@ -283,7 +297,7 @@ pub fn run() -> std::result::Result<(), String> {
     let (hook_tx, hook_rx) = std::sync::mpsc::channel();
     let port = lilith_core::receiver::port_from_env();
     match lilith_core::receiver::start(port, hook_tx) { Ok(a) => log(&format!("hooks on {a}")), Err(e) => log(&format!("hook port {port} busy: {e}")) }
-    let s = Arc::new(Shared { hooks: Mutex::new(hook_rx), hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
+    let s = Arc::new(Shared { hooks: Mutex::new(hook_rx), chat_in: Mutex::new(Vec::new()), hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
         input: Mutex::new(Vec::new()), quit: AtomicBool::new(false), hover: AtomicBool::new(false), tucked: AtomicBool::new(false), pajamas: AtomicBool::new(false), reload: AtomicBool::new(false),
         work_area: Mutex::new(work), error: Mutex::new(None) });
     let _ = SHARED.set(s.clone());
@@ -301,9 +315,11 @@ pub fn run() -> std::result::Result<(), String> {
     unsafe { let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd, windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION); }
     log(&format!("start {}x{} at {},{} scale {scale}", w, h, bounds.left, bounds.top));
     crate::menu::add_tray(hwnd);
+    if let Some(t) = arg("--chat") { s.chat_in.lock().unwrap().push(t); }   // test aid: one chat line at start, as if typed
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
         if RegisterHotKey(Some(hwnd), HOTKEY_TUCK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C' as u32).is_err() { log("Ctrl+Alt+C is taken by another app"); }
+        if RegisterHotKey(Some(hwnd), HOTKEY_TALK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'L' as u32).is_err() { log("Ctrl+Alt+L is taken by another app"); }
     }
 
     let rs = s.clone();
@@ -395,6 +411,21 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     log(&format!("dialogue: {} lines ({lang})", talk.lines.by_id.len()));
     let mut pet = pet::Pet::new(seed, talk);
     let mut gen = crate::menu::GEN.load(SeqCst);
+    // chat (main.js speak): persona, last 20 turns, mode from recent Claude activity
+    let persona_of = |talk: &crate::talk::Talk, set: &lilith_core::settings::Settings| {
+        let lang = crate::menu::str_of(set, "lang");
+        let lname = lilith_core::settings::LANGS.iter().find(|l| l.0 == lang).map_or("English", |l| l.1);
+        let profile = set.get("profile").and_then(lilith_core::profile::clean);
+        let user = profile.as_ref().map_or_else(|| std::env::var("USERNAME").unwrap_or_else(|_| "you".into()), |p| p.name.clone());
+        let lines: Vec<String> = talk.lines.by_id.values().map(|l| l.text.clone()).collect();
+        crate::chat::persona(&user, lname, &lilith_core::profile::persona_lines(profile.as_ref()), &lines)
+    };
+    let mut persona = persona_of(&pet.talk, &set);
+    let mut history: Vec<serde_json::Value> = vec![];
+    let (mut chat_turn, mut chat_mode, mut chat_user) = (0u64, None::<bool>, String::new());
+    let (chat_tx, chat_rx) = std::sync::mpsc::channel::<(u64, crate::chat::ChatEv)>();
+    let model = Arc::new(Mutex::new(None::<String>));
+    let mut last_hook: Option<Instant> = None;
     let apply = |pet: &mut pet::Pet, set: &lilith_core::settings::Settings| {
         use crate::menu::{flag, str_of};
         pet.day_cycle = flag(set, "dayCycle");
@@ -431,7 +462,9 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 lang = l;
                 pet.talk = crate::talk::Talk::load(&rip_dir(), data_dir.as_deref(), &lang, seed ^ g as u64);
                 log(&format!("dialogue: {} lines ({lang})", pet.talk.lines.by_id.len()));
+                history.clear();
             }
+            persona = persona_of(&pet.talk, &set);
             apply(&mut pet, &set);
             if !crate::menu::flag(&set, "hideFullscreen") && auto_tucked { auto_tucked = false; want_tuck = Some((false, true)); }
             if !crate::menu::flag(&set, "appAware") { fg_kind = None; if fg_private { fg_private = false; pet.on_private(&mut rig, false); } }
@@ -453,6 +486,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         let inputs: Vec<pet::Input> = std::mem::take(&mut *s.input.lock().unwrap());
         for ev in inputs {
             if matches!(ev, pet::Input::Sys("tuck")) { want_tuck = Some((!pet.tucked, false)); continue; }
+            if matches!(ev, pet::Input::Sys("chat-open")) { if pet.tucked { want_tuck = Some((false, false)); } else { pet.call_lilith(&mut rig); } continue; }
             if pet.tucked || tuck_anim.is_some() {
                 // tucked: a click brings her back; nothing else reaches her
                 if matches!(ev, pet::Input::Down(..)) && tuck_anim.is_none() { want_tuck = Some((false, false)); }
@@ -486,7 +520,36 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 perch = id.and_then(|id| wins.iter().find(|r| r.id == id)).map(|r| (r.id, x - r.x as i32));
             }
         }
+        let typed: Vec<String> = std::mem::take(&mut *s.chat_in.lock().unwrap());
+        for text in typed {
+            pet.chat_sent(&mut rig);
+            // shortcut: "Claude is open" = a hook event in the last 30 min (1.0.3 asks PowerShell for the Claude processes)
+            let open = last_hook.is_some_and(|t| t.elapsed().as_secs() < 1800);
+            if chat_mode != Some(open) { history.clear(); chat_mode = Some(open); }
+            let mode = if open { lilith_core::prompts::CLAUDE_OPEN } else { lilith_core::prompts::CLAUDE_CLOSED };
+            let mut msgs = vec![serde_json::json!({ "role": "system", "content": format!("{persona}\n\n{mode}") })];
+            msgs.extend(history.iter().cloned());
+            msgs.push(serde_json::json!({ "role": "user", "content": text }));
+            chat_turn += 1;
+            chat_user = text;
+            crate::chat::spawn(chat_turn, msgs, model.clone(), lang.clone(), chat_tx.clone());
+        }
+        while let Ok((turn, ev)) = chat_rx.try_recv() {
+            if turn != chat_turn { continue; }   // a newer message replaced this reply
+            match ev {
+                crate::chat::ChatEv::Start => pet.chat_start(&mut rig),
+                crate::chat::ChatEv::Token(t) => pet.chat_token(&t),
+                crate::chat::ChatEv::End(full) => {
+                    pet.chat_end(&mut rig);
+                    history.push(serde_json::json!({ "role": "user", "content": std::mem::take(&mut chat_user) }));
+                    history.push(serde_json::json!({ "role": "assistant", "content": full }));
+                    let n = history.len(); if n > 20 { history.drain(..n - 20); }
+                }
+                crate::chat::ChatEv::Error(m) => pet.chat_error(&mut rig, &m),
+            }
+        }
         while let Some(evt) = s.hooks.lock().unwrap().try_recv().ok() {
+            last_hook = Some(Instant::now());
             log(&format!("claude {} {}{}", evt["hook_event_name"].as_str().unwrap_or(""), evt["tool_name"].as_str().unwrap_or(""), if pet.tucked { " (tucked, ignored)" } else { "" }));
             if tuck_anim.is_none() { pet.on_claude(&mut rig, &evt); }
         }

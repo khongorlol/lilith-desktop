@@ -44,6 +44,7 @@ const WALK_SPEED: f64 = 2550.0;   // skeleton units / s, measured from left_casu
 
 struct Down { x: i32, y: i32, head: f64, patted: bool, grab: (i32, i32) }
 
+const SHOW_TALK: &[&str] = &["show_02", "show_04", "show_05", "show_06", "show_07", "show_08", "show_09", "show_010", "show_012", "show_013"];
 const PILLOW_S: f64 = 30.0 * 60.0;
 const LOOK_S: f64 = 6.0;
 const NO_LOOK: &[&str] = &["turnhead", "look_around", "screen_peek", "_walk", "peek", "hide", "sleep_", "lie_", "falling", "falled", "_snap",
@@ -91,6 +92,7 @@ pub struct Pet {
     last_tool_bubble: f64,
     claude_over: String,        // day keys: the late-work lines once a day each
     claude_late: String,
+    streamed: String,           // the Ollama reply so far
 }
 
 enum Later { Comeback(i64), AfternoonNap(i64) }
@@ -100,7 +102,7 @@ impl Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new() }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new() }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -353,6 +355,38 @@ impl Pet {
             _ => {}
         }
     }
+
+    // --- chat (pet.js sayStart / sayToken / sayEnd and the chat box) ---
+    fn mouth(rig: &mut Rig, on: bool) {
+        if !rig.has("talk_happy_long") { return; }
+        if on { let _ = rig.ctl.animation_state.set_animation_by_name(T_MOUTH, "talk_happy_long", true); } else { rig.ctl.animation_state.set_empty_animation(T_MOUTH, 0.2); }
+    }
+    /// The chat box opened: the game's "Lilith~?" node.
+    pub fn call_lilith(&mut self, rig: &mut Rig) { let s = self.talk.fire("CallLilith", None, false); self.apply(rig, s); }
+    /// You pressed Enter: a little reaction while she thinks.
+    pub fn chat_sent(&mut self, rig: &mut Rig) {
+        if self.busy || self.dragging || self.tucked { return; }
+        let a = self.pick(&rig.outfit.actions[..4.min(rig.outfit.actions.len())]);
+        self.play(rig, a);
+    }
+    pub fn chat_start(&mut self, rig: &mut Rig) {
+        self.streamed.clear();
+        self.talk.stop();
+        self.talk.show("…", 0.0);
+        Self::mouth(rig, true);
+        if self.rand() < 0.6 && !self.busy && !self.dragging && !self.tucked && std::ptr::eq(rig.outfit, &CASUAL) {
+            let shows: Vec<&str> = SHOW_TALK.iter().copied().filter(|a| rig.has(a)).collect();
+            if !shows.is_empty() { let a = self.pick(&shows); self.play(rig, a); }
+        }
+    }
+    pub fn chat_token(&mut self, t: &str) { self.streamed.push_str(t); let s = self.streamed.trim_start().to_owned(); self.talk.stream(&s); }
+    pub fn chat_end(&mut self, rig: &mut Rig) {
+        Self::mouth(rig, false);
+        let s = self.streamed.trim();
+        let text = if s.is_empty() { "…".to_owned() } else { s.to_owned() };
+        self.talk.show(&text, (text.chars().count() as f64 * 70.0).max(5000.0));
+    }
+    pub fn chat_error(&mut self, rig: &mut Rig, msg: &str) { Self::mouth(rig, false); self.talk.show(msg, 8000.0); }
 
     /// life.js walk: the rig's root motion moves the window (win.rs applies walk_step), 2.5-6.5 s.
     pub fn start_walk(&mut self, rig: &mut Rig, dir: i32) {

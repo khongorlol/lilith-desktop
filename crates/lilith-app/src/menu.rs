@@ -1,5 +1,5 @@
 //! Settings (its own file, never 1.0.x's), the tray icon and the menu shared by the tray and a right-click on her
-//! (main.js buildMenu). shortcut: Ollama, Open, Files, Talk, Listen, Demo, About, Claude hook and Copy log come with
+//! (main.js buildMenu). shortcut: Ollama status, Open, Files, Listen, Demo, About, Claude hook and Copy log come with
 //! Phases 5/6.
 use lilith_core::settings::{self as cfg, Settings};
 use lilith_life::i18n::t;
@@ -55,6 +55,7 @@ const ID_CASUAL: usize = 3;
 const ID_PAJAMAS: usize = 4;
 const ID_RESET: usize = 5;
 const ID_FILE: usize = 6;
+const ID_TALK: usize = 7;
 const ID_FLAG: usize = 100;      // + index into FLAGS
 const ID_SIZE: usize = 200;      // + index into SIZES
 const ID_SCREEN: usize = 300;    // 300 primary, 301 largest, 310 + monitor index
@@ -69,7 +70,7 @@ const VOICES: [&str; 3] = ["jp", "cn", "off"];
 const CHATTERS: [&str; 3] = ["chatty", "normal", "quiet"];
 
 /// What a menu pick asks of the app.
-pub enum Pick { None, Quit, Tuck, Outfit(&'static str), Relayout, Reload }
+pub enum Pick { None, Quit, Tuck, Talk, Outfit(&'static str), Relayout, Reload }
 
 unsafe fn item(m: HMENU, id: usize, text: &str, checked: bool, radio: bool) {
     let _ = AppendMenuW(m, MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED }, id, &HSTRING::from(text));
@@ -87,6 +88,7 @@ pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, screens: &[String]) -> Pick
     unsafe {
         let menu = CreatePopupMenu().unwrap();
         item(menu, ID_TUCK, &tr(if tucked { "m.wake" } else { "m.tuck" }), false, false);
+        item(menu, ID_TALK, &tr("m.talk"), false, false);
         item(menu, ID_CASUAL, &tr("m.casual"), !pajamas, true);
         item(menu, ID_PAJAMAS, &tr("m.pajamas"), pajamas, true);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -148,6 +150,7 @@ fn pick(cmd: usize, s: &Settings) -> Pick {
         0 => Pick::None,
         ID_QUIT => Pick::Quit,
         ID_TUCK => Pick::Tuck,
+        ID_TALK => Pick::Talk,
         ID_CASUAL => Pick::Outfit("casual"),
         ID_PAJAMAS => Pick::Outfit("pajamas"),
         ID_RESET => { set("pos", Value::Null); Pick::Relayout }

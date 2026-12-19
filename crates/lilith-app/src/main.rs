@@ -4,10 +4,13 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod audio;
+mod chat;
 mod motion;
 mod pet;
 mod rig;
 mod talk;
+#[cfg(windows)]
+mod chatbox;
 #[cfg(windows)]
 mod desk;
 #[cfg(windows)]

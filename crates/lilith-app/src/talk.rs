@@ -162,6 +162,11 @@ impl Talk {
 
     pub fn stop(&mut self) { self.chain = None; }
 
+    /// A streamed reply growing in a bubble that stays up (no fade-in restart per token).
+    pub fn stream(&mut self, text: &str) {
+        match self.shown.as_mut().filter(|s| s.until.is_none()) { Some(s) => s.text = text.to_owned(), None => self.show(text, 0.0) }
+    }
+
     /// A bubble that stays until clicked (Claude needs you) fades out on a click on her.
     pub fn dismiss(&mut self) { if let Some(s) = self.shown.as_mut().filter(|s| s.until.is_none()) { s.until = Some(self.t); } }
 
