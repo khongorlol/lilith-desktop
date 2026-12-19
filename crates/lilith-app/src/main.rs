@@ -29,6 +29,8 @@ mod win;
 mod music;
 #[cfg(windows)]
 mod bar;
+#[cfg(windows)]
+mod panel;
 
 fn main() {
     #[cfg(windows)]

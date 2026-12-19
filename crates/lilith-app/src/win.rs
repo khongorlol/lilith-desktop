@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_APP_HOVER: u32 = WM_APP + 1;
 const WM_APP_FATAL: u32 = WM_APP + 2;
 const WM_APP_CARD: u32 = WM_APP + 5;
+const WM_APP_PANEL: u32 = WM_APP + 6;
 const HOTKEY_TUCK: i32 = 1;
 const HOTKEY_TALK: i32 = 2;
 const HOTKEY_CLAUDE: i32 = 3;
@@ -49,6 +50,8 @@ struct Shared {
     work_area: Mutex<RECT>,
     error: Mutex<Option<String>>,
     music: crate::music::Now,   // Spotify's now playing, from its watcher thread
+    /// Drive transcript for the Claude panel: (everything, not yet shown).
+    panel: Mutex<(String, String)>,
     head_y: AtomicI32,   // top of her hair, window px (the right-click bar sits above it)
 }
 
@@ -158,6 +161,10 @@ fn menu_at(hwnd: HWND) {
         Pick::Launch(what) => launch(what),
         Pick::File(i) => if let Some((p, _)) = files.get(i) { show_file(p) },
         Pick::CopyLog => copy_log(),
+        Pick::Panel => { let all = s.panel.lock().unwrap().0.clone(); s.panel.lock().unwrap().1.clear(); crate::panel::open(&all, unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0); }
+        Pick::CcDir(d) => { crate::menu::set_value("ccDir", d.into()); s.stop_drive.store(true, SeqCst); }
+        Pick::CcPick => if let Some(d) = crate::setup::pick_folder("Folder for Claude to work in") { crate::menu::set_value("ccDir", d.to_string_lossy().into_owned().into()); s.stop_drive.store(true, SeqCst); },
+        Pick::CcNew => { crate::menu::forget_session(&cc_dir(&crate::menu::get()).to_string_lossy()); s.stop_drive.store(true, SeqCst); }
         Pick::Hook(on) => {
             let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
             let hook = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("lilith-hook.exe"))).unwrap_or_default();
@@ -221,6 +228,21 @@ fn music(action: &'static str) {
         };
         shared().say.lock().unwrap().push(line);
     });
+}
+
+/// Drive mode's folder: the picked one, else your home folder.
+fn cc_dir(set: &lilith_core::settings::Settings) -> std::path::PathBuf {
+    set.get("ccDir").and_then(|v| v.as_str()).map(std::path::PathBuf::from).filter(|p| p.is_dir())
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()))
+}
+
+/// Render thread -> Claude panel: the raw transcript (kept to its last ~1 MB).
+fn panel_add(hwnd: HWND, t: &str) {
+    let mut p = shared().panel.lock().unwrap();
+    p.0.push_str(t);
+    p.1.push_str(t);
+    if p.0.len() > 1 << 20 { let cut = p.0.len() - (1 << 19); let cut = (cut..p.0.len()).find(|&i| p.0.is_char_boundary(i)).unwrap_or(0); p.0.drain(..cut); }
+    unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_PANEL, WPARAM(0), LPARAM(0)); }
 }
 
 /// One of her UI lines in the bubble (render thread picks it up).
@@ -323,6 +345,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             LRESULT(0)
         }
+        WM_APP_PANEL => { let t = std::mem::take(&mut s.panel.lock().unwrap().1); crate::panel::append(&t); LRESULT(0) }
         WM_APP_FATAL => { unsafe { let _ = DestroyWindow(hwnd); } LRESULT(0) }
         WM_MOVE => {
             let mut r = RECT::default();
@@ -453,7 +476,7 @@ pub fn run() -> std::result::Result<(), String> {
     match lilith_core::receiver::start(port, hook_tx) { Ok(a) => log(&format!("hooks on {a}")), Err(e) => log(&format!("hook port {port} busy: {e}")) }
     let s = Arc::new(Shared { hooks: Mutex::new(hook_rx), chat_in: Mutex::new(Vec::new()), card: Mutex::new(None), files: Mutex::new((Vec::new(), String::new())), say: Mutex::new(Vec::new()), driving: AtomicBool::new(false), stop_drive: AtomicBool::new(false), hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
         input: Mutex::new(Vec::new()), quit: AtomicBool::new(false), hover: AtomicBool::new(false), tucked: AtomicBool::new(false), pajamas: AtomicBool::new(false), reload: AtomicBool::new(false),
-        work_area: Mutex::new(work), error: Mutex::new(None), head_y: AtomicI32::new(0), music: crate::music::watch() });
+        work_area: Mutex::new(work), error: Mutex::new(None), head_y: AtomicI32::new(0), panel: Mutex::new((String::new(), String::new())), music: crate::music::watch() });
     let _ = SHARED.set(s.clone());
 
     let hwnd = unsafe {
@@ -620,7 +643,9 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     // Drive mode
     let mut drive: Option<crate::drive::Drive> = None;
     let (drive_tx, drive_rx) = std::sync::mpsc::channel::<crate::drive::DriveEv>();
-    let (ask_tx, ask_rx) = std::sync::mpsc::channel::<(String, lilith_cc::Decision, serde_json::Value)>();
+    let mut asks: std::collections::VecDeque<(String, String, serde_json::Value)> = Default::default();   // permission asks waiting for the card
+    let mut asking: Option<(String, String, serde_json::Value, Instant)> = None;
+    let mut session_ok: std::collections::HashSet<String> = Default::default();
     let mut drive_streaming = false;
     let mut last_song: Option<pet::Song> = None;
     let apply = |pet: &mut pet::Pet, set: &lilith_core::settings::Settings| {
@@ -701,6 +726,16 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         if clock_t.elapsed().as_secs() >= 30 { clock_t = Instant::now(); pet.check_clock(&mut rig, local_hour()); pet.check_period(&mut rig, local_hour()); pet.pillow_expired(&mut rig); }
         let inputs: Vec<pet::Input> = std::mem::take(&mut *s.input.lock().unwrap());
         for ev in inputs {
+            if let (pet::Input::Card(a), Some((id, tool, input, _))) = (&ev, &asking) {   // the permission card answered
+                let d = if a == "allow" || a == "session" { lilith_cc::Decision::Allow } else { lilith_cc::Decision::Deny };
+                if a == "session" { session_ok.insert(tool.clone()); }
+                log(&format!("drive: permission {} ({a})", if d == lilith_cc::Decision::Allow { "allowed" } else { "denied" }));
+                panel_add(hwnd, &format!("[{tool} {}]\n", if a == "session" { "allowed for this session" } else if d == lilith_cc::Decision::Allow { "allowed" } else { "denied" }));
+                if let Some(dr) = drive.as_mut() { dr.answer(id, d, input); }
+                asking = None;
+                pet.talk.dismiss();
+                continue;
+            }
             if matches!(ev, pet::Input::Sys("tuck")) { want_tuck = Some((!pet.tucked, false)); continue; }
             if matches!(ev, pet::Input::Sys("setup")) { if pet.tucked { want_tuck = Some((false, false)); } else { start_setup(&mut pet, &mut rig, &set); } continue; }
             if matches!(ev, pet::Input::Sys("chat-open")) { if pet.tucked { want_tuck = Some((false, false)); } else { pet.call_lilith(&mut rig); } continue; }
@@ -778,15 +813,14 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             // Drive mode: explicit only ("/cc ..." or "/claude ..."); everything else is her own chat
             if let Some(cc) = text.strip_prefix("/cc ").or_else(|| text.strip_prefix("/claude ")).map(str::trim).filter(|t| !t.is_empty()) {
                 if drive.is_none() {
-                    let dir = set.get("ccDir").and_then(|v| v.as_str()).map(std::path::PathBuf::from).filter(|p| p.is_dir())
-                        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()));
+                    let dir = cc_dir(&set);
                     let resume = set.get("ccSessions").and_then(|m| m.get(dir.to_string_lossy().as_ref())).and_then(|v| v.as_str()).map(str::to_owned);
                     match crate::drive::Drive::start(&dir, resume, drive_tx.clone()) {
-                        Ok(d) => { log(&format!("drive: claude started in {}", dir.display())); drive = Some(d); }
+                        Ok(d) => { log(&format!("drive: claude started in {}", dir.display())); panel_add(hwnd, &format!("\n=== Claude in {} ===\n", dir.display())); session_ok.clear(); drive = Some(d); }
                         Err(e) => { log(&format!("drive: {e}")); pet.chat_error(&mut rig, &e); }
                     }
                 }
-                if let Some(d) = drive.as_mut() { if let Err(e) = d.send(cc) { log(&format!("drive send: {e}")); } }
+                if let Some(d) = drive.as_mut() { panel_add(hwnd, &format!("\n> {cc}\n")); if let Err(e) = d.send(cc) { log(&format!("drive send: {e}")); } }
                 continue;
             }
             // shortcut: "Claude is open" = a hook event in the last 30 min (1.0.3 asks PowerShell for the Claude processes)
@@ -821,34 +855,55 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                     log(&format!("drive: session {session_id} {}", model.unwrap_or_default()));
                     if let Some(d) = &drive { crate::menu::remember_session(&d.dir.to_string_lossy(), &session_id); }
                 }
-                crate::drive::DriveEv::Cc(E::AssistantDelta { text }) => { if !drive_streaming { drive_streaming = true; pet.chat_start(&mut rig); } pet.chat_token(&text); }
+                crate::drive::DriveEv::Cc(E::AssistantDelta { text }) => { panel_add(hwnd, &text); if !drive_streaming { drive_streaming = true; pet.chat_start(&mut rig); } pet.chat_token(&text); }
                 crate::drive::DriveEv::Cc(E::ToolUse { name, input, .. }) => {
                     if drive_streaming { drive_streaming = false; pet.chat_end(&mut rig); }
+                    panel_add(hwnd, &format!("\n[{name}] {}\n", crate::drive::what(&input)));
                     last_hook = Some(Instant::now());
                     pet.on_claude(&mut rig, &serde_json::json!({ "hook_event_name": "PreToolUse", "tool_name": name, "tool_input": input }));
                 }
-                crate::drive::DriveEv::Cc(E::ToolResult { is_error: true, .. }) => pet.claude_worried(&mut rig),
+                crate::drive::DriveEv::Cc(E::ToolResult { is_error: true, .. }) => { panel_add(hwnd, "[tool error]\n"); pet.claude_worried(&mut rig) }
                 crate::drive::DriveEv::Cc(E::PermissionRequest { request_id, tool_name, input }) => {
                     log(&format!("drive: permission asked for {tool_name}"));
-                    let (tx, text) = (ask_tx.clone(), crate::drive::ask_text(&tool_name, &input));
-                    std::thread::spawn(move || {
-                        let yes = unsafe { MessageBoxW(None, &windows::core::HSTRING::from(text), w!("Lilith - Claude"), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) } == IDYES;
-                        let _ = tx.send((request_id, if yes { lilith_cc::Decision::Allow } else { lilith_cc::Decision::Deny }, input));
-                    });
+                    panel_add(hwnd, &format!("\n[permission?] {tool_name}: {}\n", crate::drive::what(&input)));
+                    // "Allow for this session" covers that tool until Claude restarts; Bash is always asked
+                    if tool_name != "Bash" && session_ok.contains(&tool_name) {
+                        if let Some(d) = drive.as_mut() { d.answer(&request_id, lilith_cc::Decision::Allow, &input); }
+                        panel_add(hwnd, "[allowed for this session]\n");
+                    } else { asks.push_back((request_id, tool_name, input)); }
                 }
                 crate::drive::DriveEv::Cc(E::Result { is_error, cost_usd, duration_ms, .. }) => {
+                    panel_add(hwnd, &format!("\n--- {} ${} {:.1} s ---\n", if is_error { "error" } else { "done" }, cost_usd.map_or("?".into(), |c| format!("{c:.4}")), duration_ms.unwrap_or(0) as f64 / 1000.0));
                     log(&format!("drive: result error={is_error} cost_usd={} ms={}", cost_usd.map_or("?".into(), |c| format!("{c:.4}")), duration_ms.unwrap_or(0)));
                     if drive_streaming { drive_streaming = false; pet.chat_end(&mut rig); }
                     else { pet.on_claude(&mut rig, &serde_json::json!({ "hook_event_name": "Stop" })); }
                 }
                 crate::drive::DriveEv::Cc(_) => {}
-                crate::drive::DriveEv::Exited(_) => { log("drive: claude exited"); drive = None; drive_streaming = false; }
+                crate::drive::DriveEv::Exited(_) => { log("drive: claude exited"); panel_add(hwnd, "\n=== Claude exited ===\n"); drive = None; drive_streaming = false; }
             }
         }
-        while let Ok((id, d, input)) = ask_rx.try_recv() {
-            log(&format!("drive: permission {}", if d == lilith_cc::Decision::Allow { "allowed" } else { "denied" }));
-            if let Some(dr) = drive.as_mut() { dr.answer(&id, d, &input); }
+        // permission card: one ask at a time; 2 minutes unanswered (or Claude gone) = deny
+        if let Some((id, tool, input, t)) = &asking {
+            let gone = drive.is_none();
+            if gone || t.elapsed().as_secs() >= 120 {
+                log(&format!("drive: permission {}", if gone { "dropped (Claude exited)" } else { "denied (timed out)" }));
+                if let Some(d) = drive.as_mut() { d.answer(id, lilith_cc::Decision::Deny, input); panel_add(hwnd, &format!("[{tool} denied: no answer in 2 min]\n")); }
+                asking = None;
+                pet.talk.dismiss();
+                *s.card.lock().unwrap() = None;
+                unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_CARD, WPARAM(0), LPARAM(0)); }
+            }
         }
+        if drive.is_none() { asks.clear(); }
+        if asking.is_none() { if let Some((id, tool, input)) = asks.pop_front() {
+            if pet.tucked { want_tuck = Some((false, false)); }
+            pet.talk.show(&crate::drive::ask_text(&tool, &input), 120_000.0);
+            let mut b = vec![("Allow".to_owned(), "allow".to_owned()), ("Deny".to_owned(), "deny".to_owned())];
+            if tool != "Bash" { b.push(("Allow for this session".to_owned(), "session".to_owned())); }
+            *s.card.lock().unwrap() = Some(pet::opening::CardReq { card: pet::opening::Card::Buttons(b), error: format!("Claude wants to use {tool}"), ok: String::new(), skip: String::new() });
+            unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_CARD, WPARAM(0), LPARAM(0)); }
+            asking = Some((id, tool, input, Instant::now()));
+        } }
         s.driving.store(drive.is_some(), SeqCst);
         while let Some(evt) = s.hooks.lock().unwrap().try_recv().ok() {
             last_hook = Some(Instant::now());

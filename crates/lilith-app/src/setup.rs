@@ -32,12 +32,12 @@ fn ask(text: &str, title: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), flags | MB_TOPMOST) }
 }
 
-fn pick_folder() -> Option<PathBuf> {
+pub fn pick_folder(title: &str) -> Option<PathBuf> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS).ok()?;
-        let _ = d.SetTitle(w!("The NOexistenceN of Lilith folder (with Lilith_Data in it)"));
+        let _ = d.SetTitle(&HSTRING::from(title));
         d.Show(None).ok()?;
         let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let s = p.to_string().ok();
@@ -70,7 +70,7 @@ fn locate_game() -> Option<PathBuf> {
             continue;
         }
         if r != IDYES { return None; }
-        let Some(dir) = pick_folder() else { continue };
+        let Some(dir) = pick_folder("The NOexistenceN of Lilith folder (with Lilith_Data in it)") else { continue };
         if firstrun::is_game(&dir) { crate::menu::set_value("gameDir", dir.to_string_lossy().into_owned().into()); return Some(dir); }
         ask(&format!("This folder does not contain Lilith_Data\\resources.assets:\n{}", dir.display()), "Please choose the installed game folder", MB_OK | MB_ICONWARNING);
     }

@@ -49,6 +49,24 @@ fn set(k: &str, v: Value) {
     GEN.fetch_add(1, SeqCst);
 }
 
+/// Drive folders for the menu: the current one, then every folder with a saved session (up to 8, existing only).
+fn cc_dirs(s: &Settings) -> Vec<String> {
+    let mut v: Vec<String> = Some(str_of(s, "ccDir")).into_iter().chain(s.get("ccSessions").and_then(Value::as_object).into_iter().flat_map(|m| m.keys().cloned())).collect();
+    v.retain(|d| !d.is_empty() && std::path::Path::new(d).is_dir());
+    v.dedup();
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|d| seen.insert(d.to_lowercase()));
+    v.truncate(8);
+    v
+}
+
+/// Drive mode: forget a folder's session, so the next "/cc" starts fresh.
+pub fn forget_session(dir: &str) {
+    let mut m = get().get("ccSessions").and_then(Value::as_object).cloned().unwrap_or_default();
+    m.remove(dir);
+    set("ccSessions", Value::Object(m));
+}
+
 /// Drive mode: the session id per workspace folder, so "/cc" continues it next time (--resume).
 pub fn remember_session(dir: &str, id: &str) {
     let mut m = get().get("ccSessions").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -69,6 +87,10 @@ const ID_ABOUT: usize = 9;
 const ID_OPEN: usize = 10;       // + claude, codex, claude web, gpt web
 const ID_COPY_LOG: usize = 15;
 const ID_HOOK: usize = 16;
+const ID_PANEL: usize = 17;
+const ID_CC_PICK: usize = 18;
+const ID_CC_NEW: usize = 19;
+const ID_CC_DIR: usize = 950;    // + index into the recent Claude folders
 const ID_FILES: usize = 900;     // + index into the files list
 const ID_FLAG: usize = 100;      // + index into FLAGS
 const ID_SIZE: usize = 200;      // + index into SIZES
@@ -84,7 +106,7 @@ const VOICES: [&str; 3] = ["jp", "cn", "off"];
 const CHATTERS: [&str; 3] = ["chatty", "normal", "quiet"];
 
 /// What a menu pick asks of the app.
-pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload, Setup, Launch(&'static str), File(usize), CopyLog, Hook(bool) }
+pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload, Setup, Launch(&'static str), File(usize), CopyLog, Hook(bool), Panel, CcDir(String), CcPick, CcNew }
 
 const OPEN: [(&str, &str); 4] = [("claude", "m.claudeCli"), ("chatgpt", "m.codexCli"), ("claude-web", "m.claudeWeb"), ("chatgpt-web", "m.gptWeb")];
 
@@ -117,7 +139,18 @@ pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, driving: bool, screens: &[S
         if files.is_empty() { let _ = AppendMenuW(fm, MF_STRING | MF_GRAYED, 0, &HSTRING::from(tr("m.filesNone"))); }
         let _ = AppendMenuW(menu, MF_POPUP, fm.0 as usize, &HSTRING::from(tr("m.files")));
         item(menu, ID_TALK, &tr("m.talk"), false, false);
-        if driving { item(menu, ID_STOP_CC, "Stop Claude (Drive)", false, false); }
+        // Drive mode: Claude's raw output, and which folder "/cc" works in (session per folder, "/cc" continues it)
+        let cc = CreatePopupMenu().unwrap();
+        item(cc, ID_PANEL, "Claude panel (raw output)", false, false);
+        let _ = AppendMenuW(cc, MF_SEPARATOR, 0, None);
+        let cur = str_of(&s, "ccDir");
+        let dirs = cc_dirs(&s);
+        for (i, d) in dirs.iter().enumerate() { item(cc, ID_CC_DIR + i, d, *d == cur, true); }
+        if dirs.is_empty() { let _ = AppendMenuW(cc, MF_STRING | MF_GRAYED, 0, w!("(home folder)")); }
+        item(cc, ID_CC_PICK, "Pick folder...", false, false);
+        item(cc, ID_CC_NEW, "New session in this folder", false, false);
+        if driving { let _ = AppendMenuW(cc, MF_SEPARATOR, 0, None); item(cc, ID_STOP_CC, "Stop Claude (Drive)", false, false); }
+        let _ = AppendMenuW(menu, MF_POPUP, cc.0 as usize, w!("Claude Drive (Ctrl+Alt+K)"));
         item(menu, ID_CASUAL, &tr("m.casual"), !pajamas, true);
         item(menu, ID_PAJAMAS, &tr("m.pajamas"), pajamas, true);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -188,6 +221,10 @@ fn pick(cmd: usize, s: &Settings) -> Pick {
         ID_ABOUT => Pick::Setup,
         ID_COPY_LOG => Pick::CopyLog,
         ID_HOOK => Pick::Hook(!flag(s, "claudeHook")),
+        ID_PANEL => Pick::Panel,
+        ID_CC_PICK => Pick::CcPick,
+        ID_CC_NEW => Pick::CcNew,
+        c if (ID_CC_DIR..ID_CC_DIR + 8).contains(&c) => cc_dirs(s).get(c - ID_CC_DIR).map_or(Pick::None, |d| Pick::CcDir(d.clone())),
         c if (ID_OPEN..ID_OPEN + OPEN.len()).contains(&c) => Pick::Launch(OPEN[c - ID_OPEN].0),
         c if (ID_FILES..ID_FILES + 10).contains(&c) => Pick::File(c - ID_FILES),
         ID_CASUAL => Pick::Outfit("casual"),

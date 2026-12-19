@@ -69,9 +69,13 @@ impl Drop for Drive { fn drop(&mut self) { self.kill(); } }
 
 /// What the permission box shows: the tool and the exact command or path.
 pub fn ask_text(tool: &str, input: &serde_json::Value) -> String {
-    let what = ["command", "file_path", "notebook_path", "path", "url", "pattern"].iter().find_map(|k| input.get(*k).and_then(|v| v.as_str()))
-        .map_or_else(|| input.to_string(), str::to_owned);
-    format!("Claude wants to use {tool}:\n\n{}\n\nAllow this once?", what.chars().take(1500).collect::<String>())
+    format!("Claude wants to use {tool}:\n{}", what(input).chars().take(1500).collect::<String>())
+}
+
+/// A tool call's exact command or path (else its whole input).
+pub fn what(input: &serde_json::Value) -> String {
+    ["command", "file_path", "notebook_path", "path", "url", "pattern"].iter().find_map(|k| input.get(*k).and_then(|v| v.as_str()))
+        .map_or_else(|| input.to_string(), str::to_owned)
 }
 
 #[cfg(test)]
