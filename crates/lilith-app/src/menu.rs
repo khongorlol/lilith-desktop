@@ -90,6 +90,7 @@ const ID_HOOK: usize = 16;
 const ID_PANEL: usize = 17;
 const ID_CC_PICK: usize = 18;
 const ID_CC_NEW: usize = 19;
+const ID_UPDATE: usize = 20;
 const ID_CC_DIR: usize = 950;    // + index into the recent Claude folders
 const ID_FILES: usize = 900;     // + index into the files list
 const ID_FLAG: usize = 100;      // + index into FLAGS
@@ -106,7 +107,7 @@ const VOICES: [&str; 3] = ["jp", "cn", "off"];
 const CHATTERS: [&str; 3] = ["chatty", "normal", "quiet"];
 
 /// What a menu pick asks of the app.
-pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload, Setup, Launch(&'static str), File(usize), CopyLog, Hook(bool), Panel, CcDir(String), CcPick, CcNew }
+pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload, Setup, Launch(&'static str), File(usize), CopyLog, Hook(bool), Panel, CcDir(String), CcPick, CcNew, Update }
 
 const OPEN: [(&str, &str); 4] = [("claude", "m.claudeCli"), ("chatgpt", "m.codexCli"), ("claude-web", "m.claudeWeb"), ("chatgpt-web", "m.gptWeb")];
 
@@ -200,6 +201,7 @@ pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, driving: bool, screens: &[S
         let _ = AppendMenuW(menu, MF_POPUP, set_m.0 as usize, &HSTRING::from(tr("m.settings")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         item(menu, ID_COPY_LOG, &tr("m.copyLog"), false, false);
+        item(menu, ID_UPDATE, "Check for updates", false, false);
         item(menu, ID_QUIT, &format!("{} (Rust)", tr("m.quit")), false, false);
 
         let mut p = POINT::default();
@@ -222,6 +224,7 @@ fn pick(cmd: usize, s: &Settings) -> Pick {
         ID_COPY_LOG => Pick::CopyLog,
         ID_HOOK => Pick::Hook(!flag(s, "claudeHook")),
         ID_PANEL => Pick::Panel,
+        ID_UPDATE => Pick::Update,
         ID_CC_PICK => Pick::CcPick,
         ID_CC_NEW => Pick::CcNew,
         c if (ID_CC_DIR..ID_CC_DIR + 8).contains(&c) => cc_dirs(s).get(c - ID_CC_DIR).map_or(Pick::None, |d| Pick::CcDir(d.clone())),

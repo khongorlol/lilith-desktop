@@ -1,5 +1,6 @@
 ; Lilith 2.0 (native) per-user installer. Side by side with 1.0.x: its own folder, shortcuts and uninstall key.
 ; makensis -DVERSION=2.0.0-alpha.0 -DEXE=<lilith-rs.exe> -DHOOK=<lilith-hook.exe> -DOUT=<setup.exe> installer/lilith-rs.nsi
+; A GitHub release must name it "Lilith.2.Setup.<version>.exe" (with SHA256SUMS.txt) for update.ps1 to find it.
 !include "MUI2.nsh"
 
 !ifndef VERSION
@@ -35,6 +36,8 @@ Section "Lilith"
   File "${HOOK}"
   File "${ROOT}\lilith-pet\build\icon.ico"
   File "${ROOT}\THIRD_PARTY_NOTICES.md"
+  ; tray -> Check for updates: the latest stable GitHub release, SHA-256 checked, installed silently
+  File "update.ps1"
   ; first run reads her files from the player's own game copy (extract_lilith.py, Python 3, once)
   SetOutPath "$INSTDIR\extract"
   File "${ROOT}\extract_lilith.py"
@@ -61,6 +64,7 @@ Section "Uninstall"
   Delete "$INSTDIR\Lilith2.exe"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
+  Delete "$INSTDIR\update.ps1"
   RMDir /r "$INSTDIR\extract"
   Delete "$INSTDIR\Uninstall Lilith 2.exe"
   RMDir "$INSTDIR"

@@ -161,6 +161,16 @@ fn menu_at(hwnd: HWND) {
         Pick::Launch(what) => launch(what),
         Pick::File(i) => if let Some((p, _)) = files.get(i) { show_file(p) },
         Pick::CopyLog => copy_log(),
+        Pick::Update => {   // installer/update.ps1 next to the exe (installed builds only)
+            use std::os::windows::process::CommandExt;
+            let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_owned())).unwrap_or_default();
+            let ps1 = dir.join("update.ps1");
+            if !ps1.is_file() { log("update: update.ps1 not found next to the exe (not an installed build)"); return; }
+            let ps = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+            let r = std::process::Command::new(ps).args(["-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"]).arg(&ps1)
+                .args(["-InstalledVersion", env!("CARGO_PKG_VERSION"), "-InstallFolder"]).arg(&dir).creation_flags(0x0800_0000).spawn();
+            if let Err(e) = r { log(&format!("update: {e}")); }
+        }
         Pick::Panel => { let all = s.panel.lock().unwrap().0.clone(); s.panel.lock().unwrap().1.clear(); crate::panel::open(&all, unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0); }
         Pick::CcDir(d) => { crate::menu::set_value("ccDir", d.into()); s.stop_drive.store(true, SeqCst); }
         Pick::CcPick => if let Some(d) = crate::setup::pick_folder("Folder for Claude to work in") { crate::menu::set_value("ccDir", d.to_string_lossy().into_owned().into()); s.stop_drive.store(true, SeqCst); },
