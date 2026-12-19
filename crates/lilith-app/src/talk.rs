@@ -11,7 +11,14 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub struct Said { pub act: Option<&'static str>, pub emo: String }
 
-struct Shown { text: String, at: f64, until: Option<f64> }
+struct Shown { text: String, at: f64, until: Option<f64>, action: Option<String>, chips: Vec<(String, Chip)> }
+
+/// A chip in her bubble (dialogue.js chips): your reply to her line, or a talk-menu topic (a player line id).
+#[derive(Clone, Debug)]
+pub enum Chip { Reply(i64), Topic(i64) }
+
+/// What a chip click asks the pet to do.
+pub enum Picked { Said(Said), Music, Nothing }
 
 pub struct Talk {
     pub lines: Lines,
@@ -64,7 +71,68 @@ impl Talk {
 
     /// pet.js show(): the bubble for ms (0 = until replaced).
     pub fn show(&mut self, text: &str, ms: f64) {
-        self.shown = Some(Shown { text: text.to_owned(), at: self.t, until: (ms > 0.0).then_some(self.t + ms / 1000.0) });
+        self.shown = Some(Shown { text: text.to_owned(), at: self.t, until: (ms > 0.0).then_some(self.t + ms / 1000.0), action: None, chips: vec![] });
+    }
+    /// main.js notice(..., { action }): a click on the bubble does it (reply | copy:<text> | open:<url> | file:<path> | dismiss).
+    pub fn show_action(&mut self, text: &str, ms: f64, action: &str) {
+        self.show(text, ms);
+        if let Some(s) = self.shown.as_mut() { s.action = Some(action.to_owned()); }
+    }
+    /// The bubble's click action and its chips' labels (gfx draws them, win.rs hit-tests them).
+    pub fn action(&self) -> Option<&str> { self.shown.as_ref().filter(|s| s.chips.is_empty()).and_then(|s| s.action.as_deref()) }
+    pub fn chips(&self) -> Vec<&str> { self.shown.as_ref().map_or(vec![], |s| s.chips.iter().map(|c| c.0.as_str()).collect()) }
+    /// A bubble click without a chip: it closes (pet.js bubble click), returning its action.
+    pub fn click(&mut self) -> Option<String> {
+        let s = self.shown.as_mut().filter(|s| s.chips.is_empty())?;
+        s.until = Some(self.t);
+        s.action.take()
+    }
+
+    fn player_text(&self, id: i64, english: bool) -> Option<String> {
+        let g = self.graph.as_ref()?;
+        let p = g.players.iter().find(|p| p.id == id)?;
+        let l = self.lines.by_id.get(&p.line)?;
+        Some(resolve(if english && !l.en.is_empty() { &l.en } else { &l.text }, &self.vars()))
+    }
+
+    /// dialogue.js talkMenu: the game's topics as chips ("Talk about my feelings" -> ...). false when there are none.
+    pub fn talk_menu(&mut self, group: i64) -> bool {
+        let Some(g) = self.graph.as_ref() else { return false };
+        let x = Ctx { lines: &self.lines, clock: Clock::now(), adult: self.adult, song: self.song.is_some() };
+        let items: Vec<i64> = g.players.iter().filter(|p| p.group == group && self.lines.by_id.contains_key(&p.line)).filter(|p| {
+            g.players.iter().any(|k| k.group == p.id) || p.ps.iter().any(|s| s == "open_music")
+                || { let st: Vec<&str> = p.ps.iter().map(String::as_str).filter(|s| *s != "Menu").collect(); !st.is_empty() && !g.candidates("PlayerInitiated", Some(&st), &self.mem, &x).is_empty() }
+        }).map(|p| p.id).collect();
+        let chips: Vec<(String, Chip)> = items.into_iter().filter_map(|id| Some((self.player_text(id, false)?, Chip::Topic(id)))).collect();
+        if chips.is_empty() { return false; }
+        self.chain = None;
+        let t = if group == 0 { self.tr("talk.pick") } else { "…".into() };
+        self.show(&t, 45_000.0);
+        if let Some(s) = self.shown.as_mut() { s.chips = chips; }
+        true
+    }
+
+    /// A chip was clicked.
+    pub fn pick(&mut self, i: usize) -> Picked {
+        let Some((_, c)) = self.shown.as_mut().and_then(|s| s.chips.get(i).cloned()) else { return Picked::Nothing };
+        if let Some(s) = self.shown.as_mut() { s.chips.clear(); s.until = Some(self.t); }
+        match c {
+            Chip::Reply(next) => {
+                let Some(g) = self.graph.as_ref() else { return Picked::Nothing };
+                if !g.by_id.contains_key(&next) { return Picked::Nothing; }
+                let x = Ctx { lines: &self.lines, clock: Clock::now(), adult: self.adult, song: self.song.is_some() };
+                let p = g.run(next, &mut self.mem, &x);
+                Picked::Said(self.run(p))
+            }
+            Chip::Topic(id) => {
+                let Some(g) = self.graph.as_ref() else { return Picked::Nothing };
+                let Some(p) = g.players.iter().find(|p| p.id == id).cloned() else { return Picked::Nothing };
+                if g.players.iter().any(|k| k.group == id) { self.talk_menu(id); return Picked::Nothing; }
+                if p.ps.iter().any(|s| s == "open_music") { return Picked::Music; }
+                let st: Vec<&str> = p.ps.iter().map(String::as_str).filter(|s| *s != "Menu").collect();
+                self.fire("PlayerInitiated", Some(&st), true).map_or(Picked::Nothing, Picked::Said)
+            }
+        }
     }
     pub fn show_default(&mut self, text: &str) { let ms = (text.chars().count() as f64 * 80.0).max(3000.0); self.show(text, ms); }
 
@@ -161,8 +229,9 @@ impl Talk {
         if !due { return None; }
         let (p, _) = self.chain.take().unwrap();
         if !p.replies.is_empty() {
-            // shortcut: no reply chips yet (the talk-menu UI comes with Phase 5 chat); she waits a moment, then lets it go
-            if let Some(s) = self.shown.as_mut() { s.until = Some(self.t + 4.0); }
+            // dialogue.js offerReplies: your answers as chips; no answer in 45 s and she lets it go
+            let chips: Vec<(String, Chip)> = p.replies.iter().filter_map(|r| Some((self.player_text(r.pl, true)?, Chip::Reply(r.next)))).collect();
+            if let Some(s) = self.shown.as_mut() { s.until = Some(self.t + if chips.is_empty() { 4.0 } else { 45.0 }); s.chips = chips; }
             return None;
         }
         let next = p.next?;

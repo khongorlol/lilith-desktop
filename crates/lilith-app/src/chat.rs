@@ -8,7 +8,8 @@ use std::time::Duration;
 
 pub const RECOMMENDED_MODEL: &str = "llama3.2:latest";
 
-pub enum ChatEv { Start, Token(String), End(String), Error(String) }
+/// Error: her line, and what a click on the bubble does (main.js notice action), if anything.
+pub enum ChatEv { Start, Token(String), End(String), Error(String, Option<String>) }
 
 /// LILITH_OLLAMA (http://host:port), else 127.0.0.1:11434.
 fn base() -> (String, u16) {
@@ -123,29 +124,32 @@ Lines Lilith has said (match this voice):
 struct TurnTx(u64, Sender<(u64, ChatEv)>);
 impl TurnTx { fn send(&self, e: ChatEv) -> Result<(), std::sync::mpsc::SendError<(u64, ChatEv)>> { self.1.send((self.0, e)) } }
 
+/// main.js MODEL_SETUP_URL, as a bubble action.
+const MODEL_SETUP_URL: &str = "open:https://github.com/nuttyuwu/lilith-desktop#give-lilith-a-chat-model";
+
 /// One reply on a worker thread: wake Ollama if needed, pick the model once, stream into tx.
 pub fn spawn(turn: u64, messages: Vec<Value>, model: std::sync::Arc<std::sync::Mutex<Option<String>>>, lang: String, tx: Sender<(u64, ChatEv)>) {
     std::thread::spawn(move || {
         let tx = TurnTx(turn, tx);
         let tr = |k: &str, v: &[(&str, &str)]| lilith_life::i18n::t(&lang, k, v);
         if !ping() {
-            let _ = tx.send(ChatEv::Error(tr("ollama.waking", &[])));
-            if launch().is_err() { let _ = tx.send(ChatEv::Error(tr("ollama.missing", &[]))); return; }
-            if !(0..20).any(|_| { std::thread::sleep(Duration::from_millis(500)); ping() }) { let _ = tx.send(ChatEv::Error(tr("ollama.noWake", &[]))); return; }
+            let _ = tx.send(ChatEv::Error(tr("ollama.waking", &[]), None));
+            if launch().is_err() { let _ = tx.send(ChatEv::Error(tr("ollama.missing", &[]), Some("open:https://ollama.com/download".into()))); return; }
+            if !(0..20).any(|_| { std::thread::sleep(Duration::from_millis(500)); ping() }) { let _ = tx.send(ChatEv::Error(tr("ollama.noWake", &[]), Some("dismiss".into()))); return; }
         }
         let m = model.lock().unwrap().clone();
         let m = match m.map_or_else(pick_model, Ok) {
             Ok(m) => { *model.lock().unwrap() = Some(m.clone()); m }
-            Err(e) if e.contains("no models") => { let _ = tx.send(ChatEv::Error(tr("ollama.noModel", &[("cmd", &format!("ollama pull {RECOMMENDED_MODEL}"))]))); return; }
-            Err(e) => { crate::log_line(&format!("ollama {e}")); let _ = tx.send(ChatEv::Error(tr("ollama.modelSetup", &[]))); return; }
+            Err(e) if e.contains("no models") => { let _ = tx.send(ChatEv::Error(tr("ollama.noModel", &[("cmd", &format!("ollama pull {RECOMMENDED_MODEL}"))]), Some(format!("copy:ollama pull {RECOMMENDED_MODEL}")))); return; }
+            Err(e) => { crate::log_line(&format!("ollama {e}")); let _ = tx.send(ChatEv::Error(tr("ollama.modelSetup", &[]), Some(MODEL_SETUP_URL.into()))); return; }
         };
         let _ = tx.send(ChatEv::Start);
         match chat(&m, &messages, |t| { let _ = tx.send(ChatEv::Token(t.to_owned())); }) {
             Ok(full) => { let _ = tx.send(ChatEv::End(full)); }
             Err(e) => {
                 crate::log_line(&format!("ollama {e}"));
-                if e.contains("not found") { *model.lock().unwrap() = None; let _ = tx.send(ChatEv::Error(tr("ollama.modelGone", &[("m", &m)]))); }
-                else { let _ = tx.send(ChatEv::Error(tr("ollama.lost", &[("e", &e)]))); }
+                if e.contains("not found") { *model.lock().unwrap() = None; let _ = tx.send(ChatEv::Error(tr("ollama.modelGone", &[("m", &m)]), None)); }
+                else { let _ = tx.send(ChatEv::Error(tr("ollama.lost", &[("e", &e)]), None)); }
             }
         }
     });

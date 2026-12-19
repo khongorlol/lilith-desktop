@@ -43,7 +43,7 @@ struct Shared {
     card: Mutex<Option<pet::opening::CardReq>>,
     /// Files Claude worked on (newest first, edited?) and its last working folder (main.js noteFile / lastCwd).
     files: Mutex<(Vec<(String, bool)>, String)>,
-    say: Mutex<Vec<String>>,
+    say: Mutex<Vec<(String, Option<String>)>>,   // her UI lines, with a bubble click action
     driving: AtomicBool,     // a Drive-mode Claude process is running
     stop_drive: AtomicBool,  // kill switch from the menu   // lines typed in the chat box
     hooks: Mutex<std::sync::mpsc::Receiver<serde_json::Value>>,   // Claude Code hook events from the receiver thread   // size / screen / quality changed: the render thread starts over at the new window size
@@ -207,7 +207,7 @@ fn launch(what: &str) {
     }
     let (cmd, name, install, line) = if what == "claude" { ("claude", "Claude Code", "npm install -g @anthropic-ai/claude-code", "cli.claude") } else { ("codex", "Codex (ChatGPT CLI)", "npm install -g @openai/codex", "cli.codex") };
     let on_path = std::process::Command::new("where.exe").arg(cmd).creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
-    if !on_path { return say_key("cli.missing", &[("name", name), ("cmd", install)]); }
+    if !on_path { return say_key_action("cli.missing", &[("name", name), ("cmd", install)], Some(format!("copy:{install}"))); }
     let cwd = Some(shared().files.lock().unwrap().1.clone()).filter(|d| std::path::Path::new(d).is_dir())
         .unwrap_or_else(|| std::env::var("USERPROFILE").unwrap_or_default());
     say_key(line, &[]);
@@ -226,7 +226,7 @@ fn music(action: &'static str) {
             Some(m) => format!("♪ {}{}{}", m.title, if m.artist.is_empty() { String::new() } else { format!(" — {}", m.artist) }, if m.playing { String::new() } else { t("spotify.paused") }),
             None => t("spotify.none"),
         };
-        shared().say.lock().unwrap().push(line);
+        shared().say.lock().unwrap().push((line, None));
     });
 }
 
@@ -246,9 +246,29 @@ fn panel_add(hwnd: HWND, t: &str) {
 }
 
 /// One of her UI lines in the bubble (render thread picks it up).
-fn say_key(key: &str, vars: &[(&str, &str)]) {
+fn say_key(key: &str, vars: &[(&str, &str)]) { say_key_action(key, vars, None) }
+fn say_key_action(key: &str, vars: &[(&str, &str)], action: Option<String>) {
     let lang = crate::menu::str_of(&crate::menu::get(), "lang");
-    shared().say.lock().unwrap().push(lilith_life::i18n::t(&lang, key, vars));
+    shared().say.lock().unwrap().push((lilith_life::i18n::t(&lang, key, vars), action));
+}
+
+/// Text to the clipboard (clip.exe takes UTF-16 with a BOM).
+fn clip(text: &str) -> bool {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in text.encode_utf16() { bytes.extend_from_slice(&u.to_le_bytes()); }
+    let Ok(mut c) = std::process::Command::new("clip.exe").creation_flags(0x0800_0000).stdin(std::process::Stdio::piped()).spawn() else { return false };
+    if let Some(mut i) = c.stdin.take() { let _ = i.write_all(&bytes); }
+    c.wait().is_ok_and(|s| s.success())
+}
+
+/// main.js 'bubble-click': what a click on her bubble does.
+fn bubble_action(a: &str) {
+    if let Some(t) = a.strip_prefix("copy:") { if clip(t) { say_key("copied", &[]); } }
+    else if let Some(u) = a.strip_prefix("open:").filter(|u| u.starts_with("https://")) { unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(u), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); } }
+    else if let Some(p) = a.strip_prefix("file:") { show_file(p); }
+    else if a == "music" { music("toggle"); }
 }
 
 fn show_file(p: &str) {
@@ -259,21 +279,13 @@ fn show_file(p: &str) {
 
 /// Tray -> Copy log: the end of the log plus versions, for a bug report (clip.exe takes UTF-16 with a BOM).
 fn copy_log() {
-    use std::io::Write;
-    use std::os::windows::process::CommandExt;
     let log_file = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LilithRust").join("lilith.log");
     let text = std::fs::read_to_string(log_file).unwrap_or_default();
     let tail: Vec<&str> = text.lines().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
     let set = crate::menu::get();
     let head = format!("Lilith {} (Rust) | Windows | lang {} | quality {}\n", env!("CARGO_PKG_VERSION"), crate::menu::str_of(&set, "lang"), crate::menu::str_of(&set, "quality"));
     let body = head + &tail.join("\n");
-    let mut bytes = vec![0xFF, 0xFE];
-    for u in body.encode_utf16() { bytes.extend_from_slice(&u.to_le_bytes()); }
-    if let Ok(mut c) = std::process::Command::new("clip.exe").creation_flags(0x0800_0000).stdin(std::process::Stdio::piped()).spawn() {
-        if let Some(mut i) = c.stdin.take() { let _ = i.write_all(&bytes); }
-        let _ = c.wait();
-        say_key("logCopied", &[]);
-    }
+    if clip(&body) { say_key("logCopied", &[]); }
 }
 
 /// Ctrl+Alt+L / menu Talk: she comes out if tucked, says "Lilith~?", and the box opens under her head.
@@ -432,6 +444,13 @@ fn rip_dir() -> std::path::PathBuf {
 
 pub fn run() -> std::result::Result<(), String> {
     std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
+    if std::env::args().any(|a| a == "--unhook") {   // the uninstaller: take out Claude's hook only if it points at this install's lilith-hook.exe
+        let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+        let hook = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("lilith-hook.exe"))).unwrap_or_default();
+        let text = std::fs::read_to_string(home.join(".claude").join("settings.json")).unwrap_or_default().replace("\\\\", "\\").to_lowercase();
+        if !hook.as_os_str().is_empty() && text.contains(&hook.to_string_lossy().to_lowercase()) { let _ = lilith_core::claude_hooks::uninstall(&home); }
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--bar-preview") {   // test aid: the bar at (-1000, 300) on screen for 5 s, never focused
         crate::bar::toggle(-1000, 300, 1.0, |_| {});
         let t = Instant::now();
@@ -590,6 +609,8 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let (mut h, normal_h) = (h, h);
     let mut normal_rect: Option<RECT> = None;   // the standing window while a wide pose (sofa, bed) is framed
     let mut act_tuck_at = std::env::args().collect::<Vec<_>>().windows(2).any(|a| a[0] == "--act" && a[1] == "tuck").then(Instant::now);
+    let mut bubble_hit: Option<crate::gfx::BubbleHit> = None;   // last frame's bubble and chips, window px
+    let mut skip_up = false;   // a press on the bubble: its release isn't hers either
     let mut poof = 9.0f64;   // seconds since the window jumped for a new frame
     // pet.js poof sparkles: a burst over her when she vanishes for a jump (frames, sitting, tuck)
     let (mut sparks, mut spark_t, mut burst_req): (Vec<crate::motion::Sparkle>, f64, bool) = (vec![], 9.0, false);
@@ -650,7 +671,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let mut asks: std::collections::VecDeque<(String, String, serde_json::Value)> = Default::default();   // permission asks waiting for the card
     let mut asking: Option<(String, String, serde_json::Value, Instant)> = None;
     let mut session_ok: std::collections::HashSet<String> = Default::default();
-    let mut drive_streaming = false;
+    let (mut turn_log, mut drive_text, mut narrate_turn) = (lilith_cc::TurnLog::default(), String::new(), 0u64);   // the Drive turn so far, for her narration
     let mut last_song: Option<pet::Song> = None;
     let apply = |pet: &mut pet::Pet, set: &lilith_core::settings::Settings| {
         use crate::menu::{flag, str_of};
@@ -740,6 +761,18 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 pet.talk.dismiss();
                 continue;
             }
+            // pet.js bubble click: a chip, or the bubble's action; either way not a poke
+            if let (pet::Input::Down(x, y), Some(b)) = (&ev, &bubble_hit) {
+                let (lx, ly) = ((x - s.win_x.load(SeqCst)) as f32, (y - s.win_y.load(SeqCst)) as f32);
+                let inside = |r: &[f32; 4]| lx >= r[0] && lx < r[2] && ly >= r[1] && ly < r[3];
+                if inside(&b.rect) {
+                    let chip = b.chips.iter().position(inside);
+                    if let Some(a) = pet.bubble_click(&mut rig, chip) { bubble_action(&a); }
+                    skip_up = true;
+                    continue;
+                }
+            }
+            if matches!(ev, pet::Input::Up) && std::mem::take(&mut skip_up) { continue; }
             if matches!(ev, pet::Input::Sys("tuck")) { want_tuck = Some((!pet.tucked, false)); continue; }
             if matches!(ev, pet::Input::Sys("setup")) { if pet.tucked { want_tuck = Some((false, false)); } else { start_setup(&mut pet, &mut rig, &set); } continue; }
             if matches!(ev, pet::Input::Sys("chat-open")) { if pet.tucked { want_tuck = Some((false, false)); } else { pet.call_lilith(&mut rig); } continue; }
@@ -803,7 +836,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 perch = id.and_then(|id| wins.iter().find(|r| r.id == id)).map(|r| (r.id, x - r.x as i32));
             }
         }
-        for t in std::mem::take(&mut *s.say.lock().unwrap()) { pet.talk.show_default(&t); }
+        for (t, a) in std::mem::take(&mut *s.say.lock().unwrap()) { match a { Some(a) => pet.talk.show_action(&t, 0.0, &a), None => pet.talk.show_default(&t) } }
         let now_song = s.music.lock().unwrap().clone();
         if now_song != last_song { log(&format!("spotify {}", now_song.as_ref().map_or("none", |m| if m.playing { "playing" } else { "paused" }))); last_song = now_song; if tuck_anim.is_none() { pet.on_music(&mut rig, last_song.as_ref()); } }
         let typed: Vec<String> = std::mem::take(&mut *s.chat_in.lock().unwrap());
@@ -843,13 +876,18 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             match ev {
                 crate::chat::ChatEv::Start => pet.chat_start(&mut rig),
                 crate::chat::ChatEv::Token(t) => pet.chat_token(&t),
+                crate::chat::ChatEv::End(_) if turn == narrate_turn => {   // narration: not part of her chat history; a click shows Claude's reply
+                    pet.chat_end(&mut rig);
+                    if let Some(t) = pet.talk.bubble().map(|b| b.0.to_owned()) { let more = lilith_life::i18n::t(&lang, "claude.clickReply", &[]); pet.talk.show_action(&format!("{t}\n{more}"), 15_000.0, "reply"); }
+                }   // narration: not part of her chat history
+                crate::chat::ChatEv::Error(..) if turn == narrate_turn => { let t = lilith_life::i18n::t(&lang, "claude.finished", &[]); pet.talk.show_action(&t, 15_000.0, "reply"); }
                 crate::chat::ChatEv::End(full) => {
                     pet.chat_end(&mut rig);
                     history.push(serde_json::json!({ "role": "user", "content": std::mem::take(&mut chat_user) }));
                     history.push(serde_json::json!({ "role": "assistant", "content": full }));
                     let n = history.len(); if n > 20 { history.drain(..n - 20); }
                 }
-                crate::chat::ChatEv::Error(m) => pet.chat_error(&mut rig, &m),
+                crate::chat::ChatEv::Error(m, a) => { pet.chat_error(&mut rig, &m); if let Some(a) = a { pet.talk.show_action(&m, 0.0, &a); } }
             }
         }
         while let Ok(ev) = drive_rx.try_recv() {
@@ -859,14 +897,14 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                     log(&format!("drive: session {session_id} {}", model.unwrap_or_default()));
                     if let Some(d) = &drive { crate::menu::remember_session(&d.dir.to_string_lossy(), &session_id); }
                 }
-                crate::drive::DriveEv::Cc(E::AssistantDelta { text }) => { panel_add(hwnd, &text); if !drive_streaming { drive_streaming = true; pet.chat_start(&mut rig); } pet.chat_token(&text); }
+                crate::drive::DriveEv::Cc(E::AssistantDelta { text }) => { panel_add(hwnd, &text); drive_text.push_str(&text); }   // Claude's words: the panel; she narrates at the end
                 crate::drive::DriveEv::Cc(E::ToolUse { name, input, .. }) => {
-                    if drive_streaming { drive_streaming = false; pet.chat_end(&mut rig); }
                     panel_add(hwnd, &format!("\n[{name}] {}\n", crate::drive::what(&input)));
+                    turn_log.tool(&name, &input);
                     last_hook = Some(Instant::now());
                     pet.on_claude(&mut rig, &serde_json::json!({ "hook_event_name": "PreToolUse", "tool_name": name, "tool_input": input }));
                 }
-                crate::drive::DriveEv::Cc(E::ToolResult { is_error: true, .. }) => { panel_add(hwnd, "[tool error]\n"); pet.claude_worried(&mut rig) }
+                crate::drive::DriveEv::Cc(E::ToolResult { is_error: true, .. }) => { panel_add(hwnd, "[tool error]\n"); turn_log.errors += 1; pet.claude_worried(&mut rig) }
                 crate::drive::DriveEv::Cc(E::PermissionRequest { request_id, tool_name, input }) => {
                     log(&format!("drive: permission asked for {tool_name}"));
                     panel_add(hwnd, &format!("\n[permission?] {tool_name}: {}\n", crate::drive::what(&input)));
@@ -879,11 +917,16 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 crate::drive::DriveEv::Cc(E::Result { is_error, cost_usd, duration_ms, .. }) => {
                     panel_add(hwnd, &format!("\n--- {} ${} {:.1} s ---\n", if is_error { "error" } else { "done" }, cost_usd.map_or("?".into(), |c| format!("{c:.4}")), duration_ms.unwrap_or(0) as f64 / 1000.0));
                     log(&format!("drive: result error={is_error} cost_usd={} ms={}", cost_usd.map_or("?".into(), |c| format!("{c:.4}")), duration_ms.unwrap_or(0)));
-                    if drive_streaming { drive_streaming = false; pet.chat_end(&mut rig); }
-                    else { pet.on_claude(&mut rig, &serde_json::json!({ "hook_event_name": "Stop" })); }
+                    // her own words about the turn, from facts only; Claude's reply waits behind a click on her bubble
+                    pet.claude_reply = std::mem::take(&mut drive_text);
+                    let facts = std::mem::take(&mut turn_log).summary(is_error, cost_usd, duration_ms.unwrap_or(0) as f64 / 1000.0);
+                    chat_turn += 1;
+                    narrate_turn = chat_turn;
+                    let msgs = vec![serde_json::json!({ "role": "system", "content": format!("{persona}\n\n{}", lilith_core::prompts::CLAUDE_NARRATE) }), serde_json::json!({ "role": "user", "content": facts })];
+                    crate::chat::spawn(chat_turn, msgs, model.clone(), lang.clone(), chat_tx.clone());
                 }
                 crate::drive::DriveEv::Cc(_) => {}
-                crate::drive::DriveEv::Exited(_) => { log("drive: claude exited"); panel_add(hwnd, "\n=== Claude exited ===\n"); drive = None; drive_streaming = false; }
+                crate::drive::DriveEv::Exited(_) => { log("drive: claude exited"); panel_add(hwnd, "\n=== Claude exited ===\n"); drive = None; turn_log = Default::default(); drive_text.clear(); }
             }
         }
         // permission card: one ask at a time; 2 minutes unanswered (or Claude gone) = deny
@@ -1093,11 +1136,12 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             let p = cur;
             let (lx, ly) = ((p.x - pos.0) as f64, (p.y - pos.1) as f64);
             let inside = lx >= 0.0 && ly >= 0.0 && lx < w as f64 && ly < h as f64;
-            let now_hover = inside && {
+            let on_bubble = bubble_hit.as_ref().is_some_and(|b| { let (x, y) = (lx as f32, ly as f32); x >= b.rect[0] && x < b.rect[2] && y >= b.rect[1] && y < b.rect[3] });
+            let now_hover = inside && (on_bubble || {
                 let wx = cx + (lx - w as f64 / 2.0) * zoom;   // world x; a mirrored skeleton's vertices are already mirrored
                 let wy = cy - (ly - h as f64 / 2.0) * zoom;
                 rig::hit(&rs, &rig.pages, wx as f32, wy as f32)
-            };
+            });
             if now_hover != hover {
                 hover = now_hover;
                 s.hover.store(hover, SeqCst);
@@ -1127,12 +1171,15 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         }
         let top = rs.iter().flat_map(|r| r.vertices.iter()).map(|v| v[1]).fold(f32::MIN, f32::max) as f64;
         s.head_y.store((h as f64 / 2.0 - (top - cy) / zoom) as i32, SeqCst);
+        bubble_hit = None;
         if let Some((text, opacity)) = pet.talk.bubble() {
             // bottom edge 10 px above the top of her hair (pet.js layoutUi)
             let bar = crate::bar::BAR_TOP.load(SeqCst);
             let under = if bar == i32::MAX { f64::MAX } else { (bar - s.win_y.load(SeqCst)) as f64 - 3.0 * dpi };   // above the open bar
             let bottom = (h as f64 / 2.0 - (top - cy) / zoom - 10.0 * dpi).min(under) as f32;
-            if let Err(e) = gfx.bubble(&crate::gfx::Bubble { text, bottom, opacity, dpi: dpi as f32 }) { log(&format!("bubble: {e}")); }
+            let chips = pet.talk.chips();
+            let action = pet.talk.action().is_some();
+            match gfx.bubble(&crate::gfx::Bubble { text, bottom, opacity, dpi: dpi as f32, chips: &chips, action }) { Ok(hit) => bubble_hit = Some(hit), Err(e) => log(&format!("bubble: {e}")) }
         }
         gfx.present().map_err(|e| format!("present: {e}"))?;
 

@@ -143,6 +143,10 @@ pub struct Pet {
     pub listen: bool,
     /// The right-click bar is open: she holds still under it (pet.js idle waits while #bar shows).
     pub bar_open: bool,
+    /// Claude's last full Drive reply: a click on her bubble shows it (claude.finished).
+    pub claude_reply: String,
+    /// "Lilith~?" from the chat box: her talk menu follows once she's said it (pet.js openChat).
+    menu_after_call: bool,
     music_talk_at: f64,
     last_song: String,
 }
@@ -159,7 +163,7 @@ impl Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None, props_q: vec![], snack_day: String::new(), birthday: None, since_ms: 0, milestone_at: 20.0, music_on: false, listen: false, bar_open: false, music_talk_at: -1e9, last_song: String::new() }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None, props_q: vec![], snack_day: String::new(), birthday: None, since_ms: 0, milestone_at: 20.0, music_on: false, listen: false, bar_open: false, claude_reply: String::new(), menu_after_call: false, music_talk_at: -1e9, last_song: String::new() }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -442,8 +446,12 @@ impl Pet {
                 let what = if kind == "Bash" { cut(&[s("description"), s("command")].into_iter().find(|x| !x.is_empty()).unwrap_or_default(), 80) }
                     else { file.rsplit(['/', '\\']).next().filter(|b| !b.is_empty()).map_or_else(|| s("pattern"), str::to_owned) };
                 let key = match kind { "Edit" => "claude.edit", "Read" => "claude.read", _ => "claude.run" };
-                // shortcut: 1.0.3's bubble click opens Explorer at the file; the Rust bubble isn't clickable yet
-                self.talk.show(&i18n::t(&self.talk.lang, key, &[("w", &what)]), if file.is_empty() { 2500.0 } else { 4000.0 });
+                let line = i18n::t(&self.talk.lang, key, &[("w", &what)]);
+                if file.is_empty() { self.talk.show(&line, 2500.0); }
+                else {   // a click shows the file in Explorer (main.js claude.clickShow)
+                    let full = std::path::Path::new(evt["cwd"].as_str().unwrap_or("")).join(&file);
+                    self.talk.show_action(&format!("{line}\n{}", self.talk.tr("claude.clickShow")), 4000.0, &format!("file:{}", full.display()));
+                }
             }
             _ => {}
         }
@@ -455,9 +463,28 @@ impl Pet {
         if on { let _ = rig.ctl.animation_state.set_animation_by_name(T_MOUTH, "talk_happy_long", true); } else { rig.ctl.animation_state.set_empty_animation(T_MOUTH, 0.2); }
     }
     /// The chat box opened: the game's "Lilith~?" node.
-    pub fn call_lilith(&mut self, rig: &mut Rig) { let s = self.talk.fire("CallLilith", None, false); self.apply(rig, s); }
+    pub fn call_lilith(&mut self, rig: &mut Rig) { let s = self.talk.fire("CallLilith", None, false); self.apply(rig, s); self.menu_after_call = true; }
+
+    /// A click on her bubble: a chip (Some(index)) or the bubble itself. Returns the action for win.rs to run
+    /// (copy:/open:/file:/music); "reply" (Claude's full reply) and "dismiss" are handled here.
+    pub fn bubble_click(&mut self, rig: &mut Rig, chip: Option<usize>) -> Option<String> {
+        self.menu_after_call = false;
+        if let Some(i) = chip {
+            return match self.talk.pick(i) {
+                crate::talk::Picked::Said(s) => { self.apply(rig, Some(s)); None }
+                crate::talk::Picked::Music => Some("music".into()),
+                crate::talk::Picked::Nothing => None,
+            };
+        }
+        match self.talk.click()?.as_str() {
+            "reply" => { let t = if self.claude_reply.trim().is_empty() { self.talk.tr("claude.nothing") } else { self.claude_reply.trim().to_owned() }; self.talk.show_action(&t, 0.0, "dismiss"); None }
+            "dismiss" => None,
+            a => Some(a.to_owned()),
+        }
+    }
     /// You pressed Enter: a little reaction while she thinks.
     pub fn chat_sent(&mut self, rig: &mut Rig) {
+        self.menu_after_call = false;
         if self.busy || self.dragging || self.tucked { return; }
         let a = self.pick(&rig.outfit.actions[..4.min(rig.outfit.actions.len())]);
         self.play(rig, a);
@@ -675,6 +702,7 @@ impl Pet {
             if let Some((e, _)) = self.then.as_ref().filter(|t| matches!(t.1, Then::Sway)).map(|t| (t.0, ())) { rig.rewind(e, if std::ptr::eq(rig.outfit, &CASUAL) { 0.47 } else { 0.0 }); }
         }
         self.activity_tick(rig);
+        if self.menu_after_call && !self.talk.chain_on() && !self.talk.audio.speaking() { self.menu_after_call = false; self.talk.talk_menu(0); }
         if !self.busy && !self.bar_open && !self.dragging && !self.falling && self.down.is_none() && !self.sulking && !self.dozing && !self.talk.chain_on() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
         act
     }
@@ -1452,5 +1480,25 @@ mod tests {
         pet.on_music(&mut rig, Some(&Song { playing: false, ..song }));
         for _ in 0..1800 { step(&mut pet, &mut rig, 1, (0, 0)); if pet.activity.is_none() { break; } }
         assert_eq!(pet.activity, None);
+        // talk menu chips: topics, a sub-menu, then a topic she answers; a bubble action comes back on click
+        pet.talk.stop();
+        assert!(pet.talk.talk_menu(0), "talk menu");
+        let top = pet.talk.chips().len();
+        assert!(top > 0);
+        let mut said = false;
+        for _ in 0..4 {
+            if pet.talk.chips().is_empty() { break; }
+            let _ = pet.bubble_click(&mut rig, Some(0));
+            if pet.talk.chain_on() { said = true; break; }
+        }
+        assert!(said, "a topic leads to her answer");
+        pet.talk.stop();
+        pet.talk.show_action("x", 0.0, "copy:ollama pull llama3.2");
+        assert_eq!(pet.bubble_click(&mut rig, None).as_deref(), Some("copy:ollama pull llama3.2"));
+        pet.claude_reply = "Claude said hi".into();
+        pet.talk.show_action("done", 0.0, "reply");
+        assert_eq!(pet.bubble_click(&mut rig, None), None);
+        step(&mut pet, &mut rig, 2, (0, 0));
+        assert_eq!(pet.talk.bubble().unwrap().0, "Claude said hi");
     }
 }

@@ -114,8 +114,44 @@ pub fn narration_fact(e: &Event) -> Option<String> {
     }
 }
 
+/// One Drive turn as structured state for her narration (plan section 4): tools with only a file basename or a
+/// short command, failures, cost and time. Claude's own words stay out of it (they go to the Claude panel).
+#[derive(Default, Debug, Clone)]
+pub struct TurnLog { pub tools: Vec<(String, String)>, pub errors: u32 }
+
+impl TurnLog {
+    pub fn tool(&mut self, name: &str, input: &Value) {
+        let what = if let Some(p) = ["file_path", "notebook_path", "path"].iter().find_map(|k| input.get(*k).and_then(Value::as_str)) {
+            p.rsplit(['/', '\\']).next().unwrap_or(p).to_owned()
+        } else if let Some(c) = input.get("command").and_then(Value::as_str) {
+            c.split_whitespace().next().unwrap_or("").chars().take(24).collect()
+        } else { String::new() };
+        self.tools.push((name.to_owned(), what));
+    }
+    /// The facts for the narration prompt.
+    pub fn summary(&self, is_error: bool, cost_usd: Option<f64>, secs: f64) -> String {
+        let mut t: Vec<String> = self.tools.iter().map(|(n, w)| if w.is_empty() { n.clone() } else { format!("{n} {w}") }).collect();
+        t.dedup();
+        if t.len() > 12 { let n = t.len() - 12; t.truncate(12); t.push(format!("and {n} more")); }
+        format!("Claude Code finished a turn. Result: {}. Tools used: {}. Failed tool calls: {}. Time: {:.0} s.{}",
+            if is_error { "error" } else { "success" }, if t.is_empty() { "none".into() } else { t.join(", ") }, self.errors, secs,
+            cost_usd.map_or(String::new(), |c| format!(" Cost: ${c:.2}.")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn turn_summary_has_only_facts() {
+        let mut t = super::TurnLog::default();
+        t.tool("Edit", &serde_json::json!({"file_path": "C:\\code\\app\\main.rs", "old_string": "secret"}));
+        t.tool("Bash", &serde_json::json!({"command": "cargo test --workspace"}));
+        t.errors = 1;
+        let s = t.summary(false, Some(0.0412), 12.4);
+        assert!(s.contains("Edit main.rs") && s.contains("Bash cargo") && s.contains("Failed tool calls: 1") && s.contains("$0.04"));
+        assert!(!s.contains("secret") && !s.contains("code\\app"));
+    }
+
     use super::*;
 
     #[test]

@@ -1,5 +1,5 @@
 ; Lilith 2.0 (native) per-user installer. Side by side with 1.0.x: its own folder, shortcuts and uninstall key.
-; makensis -DVERSION=2.0.0-alpha.0 -DEXE=<lilith-rs.exe> -DOUT=<setup.exe> installer/lilith-rs.nsi
+; makensis -DVERSION=2.0.0-alpha.0 -DEXE=<lilith-rs.exe> -DHOOK=<lilith-hook.exe> -DOUT=<setup.exe> installer/lilith-rs.nsi
 !include "MUI2.nsh"
 
 !ifndef VERSION
@@ -31,6 +31,8 @@ Section "Lilith"
   ; a running Lilith 2 holds the exe (1.0.x is Lilith.exe and is left alone)
   nsExec::Exec 'taskkill /IM Lilith2.exe /F'
   File /oname=Lilith2.exe "${EXE}"
+  ; Claude Code hook (tray -> Settings -> Claude hook points ~/.claude/settings.json here)
+  File "${HOOK}"
   File "${ROOT}\lilith-pet\build\icon.ico"
   File "${ROOT}\THIRD_PARTY_NOTICES.md"
   ; first run reads her files from the player's own game copy (extract_lilith.py, Python 3, once)
@@ -54,6 +56,8 @@ SectionEnd
 ; Keeps %LOCALAPPDATA%\LilithRust (settings, your day, log) and ~/LilithRip (deleteAppDataOnUninstall=false).
 Section "Uninstall"
   nsExec::Exec 'taskkill /IM Lilith2.exe /F'
+  ExecWait '"$INSTDIR\Lilith2.exe" --unhook'   ; only removes Claude's hook if it points at this install
+  Delete "$INSTDIR\lilith-hook.exe"
   Delete "$INSTDIR\Lilith2.exe"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
