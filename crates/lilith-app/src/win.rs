@@ -355,8 +355,9 @@ fn resize_kept(hwnd: HWND) {
     unsafe { let _ = GetWindowRect(hwnd, &mut r); }
     let (w, h) = (b.right - b.left, b.bottom - b.top);
     if (w, h) == (r.right - r.left, r.bottom - r.top) { return; }
-    let x = ((r.left + r.right) / 2 - w / 2).clamp(work.left - w / 2, work.right - w / 2);
-    let y = (r.bottom - h).max(work.top);
+    let wa = work_area_at(hwnd);   // the screen she is on now, not the settings' display
+    let x = ((r.left + r.right) / 2 - w / 2).clamp(wa.left - w / 2, wa.right - w / 2);
+    let y = (r.bottom - h).max(wa.top);
     *s.work_area.lock().unwrap() = work;
     unsafe { let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE); }
     s.win_x.store(x, SeqCst);

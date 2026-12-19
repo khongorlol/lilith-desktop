@@ -222,6 +222,9 @@ static PAGE_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 impl Rig {
     /// rip: the LilithRip folder. scale: texture_scale(). Pages decode in parallel.
     pub fn load(rip: &Path, scale: f64) -> Result<Rig, String> {
+        // page ids index this rig's `pages`: a reload (new size, quality, screen) starts again at 0, else every page is out of range
+        NEXT_PAGE.store(0, Ordering::SeqCst);
+        PAGE_PATHS.lock().unwrap().clear();
         rusty_spine::extension::set_create_texture_cb(|page, path| {
             let i = NEXT_PAGE.fetch_add(1, Ordering::SeqCst);
             PAGE_PATHS.lock().unwrap().push(PathBuf::from(path));

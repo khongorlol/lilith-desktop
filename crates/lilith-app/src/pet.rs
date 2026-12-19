@@ -1567,4 +1567,17 @@ mod tests {
         pet.demo_stop(&mut rig);
         assert!(!pet.demo_on() && rig.frame.is_none() && rig.props.is_empty());
     }
+
+    /// A second load (size / quality change reloads) must find its pages again: it once loaded 0/31 and she vanished.
+    #[test]
+    #[ignore]
+    fn real_reload() {
+        let rip = std::path::PathBuf::from(std::env::var("LILITH_RIP").expect("LILITH_RIP"));
+        let a = Rig::load(&rip, 1.0 / 16.0).unwrap();
+        let first = a.pages.iter().filter(|p| p.is_some()).count();
+        drop(a);
+        let b = Rig::load(&rip, 1.0 / 8.0).unwrap();
+        assert!(first > 0);
+        assert_eq!(b.pages.iter().filter(|p| p.is_some()).count(), first);
+    }
 }
