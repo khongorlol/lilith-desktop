@@ -22,7 +22,7 @@ pub struct Outfit {
     pub name: &'static str, pub skins: &'static [&'static str], pub idle: &'static str, pub falling: &'static str, pub falled: &'static str,
     pub greet: &'static str, pub snap: &'static str, pub rub_head: &'static str, pub actions: &'static [&'static str],
 }
-pub const CASUAL: Outfit = Outfit { name: "casual", skins: &["default/casual", "default/glasses_none", "default/hat_none"], idle: "stand_casual_idle",
+pub static CASUAL: Outfit = Outfit { name: "casual", skins: &["default/casual", "default/glasses_none", "default/hat_none"], idle: "stand_casual_idle",
     falling: "stand_casual_falling", falled: "stand_casual_falled", greet: "stand_casual_greet", snap: "stand_casual_snap", rub_head: "stand_casual_rub_head",
     actions: &["stand_casual_lazy_wave", "stand_casual_shy_giggle", "stand_casual_pout", "stand_casual_think",
         "stand_casual_look_around", "stand_casual_stretch", "stand_casual_small_yawn", "stand_casual_blush",
@@ -31,7 +31,7 @@ pub const CASUAL: Outfit = Outfit { name: "casual", skins: &["default/casual", "
         "stand_casual_tense", "stand_casual_look_down", "stand_casual_fake_angry", "stand_casual_fake_wronged", "stand_casual_fake_cry",
         "stand_casual_stern_smile", "stand_casual_sneeze_tiny", "stand_casual_empty_hands", "stand_casual_arrange", "stand_casual_intro",
         "stand_casual_magic_cast", "stand_casual_rub_face"] };
-pub const PAJAMAS: Outfit = Outfit { name: "pajamas", skins: &["default/pajamas", "default/glasses_none", "default/hat_none"], idle: "stand_pajamas_idle",
+pub static PAJAMAS: Outfit = Outfit { name: "pajamas", skins: &["default/pajamas", "default/glasses_none", "default/hat_none"], idle: "stand_pajamas_idle",
     falling: "stand_pajamas_falling", falled: "stand_pajamas_falled", greet: "stand_pajamas_stretch", snap: "stand_pajamas_snap", rub_head: "stand_pajamas_rub_head",
     actions: &["stand_pajamas_stretch", "stand_pajamas_yawn", "stand_pajamas_tsundere", "stand_pajamas_rub_head",
         "stand_pajamas_drowsy_slump", "stand_pajamas_music"] };
@@ -196,7 +196,18 @@ pub struct Rig {
     pub frame: Option<[f32; 4]>,
     /// Skeleton units the camera moves up (sitting on a window's edge: the window drops by the same amount).
     pub seat_shift: f32,
+    /// Window px of extra headroom above her while sitting / lying on a window (her scale stays).
+    pub head_up: f64,
+    held: bool,
 }
+
+/// life.js: stand_casual_sit_down ends with root.y = -SIT_DROP; the sit_* loops are authored at root 0, so it is held.
+pub const SIT_DROP: f32 = 2157.0;
+/// Root holds that put her thigh tops / hair tips on the ground line lying (life.js, measured).
+pub const LIE_THIGH: f32 = 2264.0;
+pub const LIE_HAIR: f32 = 2032.0;
+const SIT_LOOPS: &[&str] = &["sit_casual_idle", "sit_casual_shake_leg", "sit_casual_turnhead"];
+const LIE_LOOPS: &[&str] = &["lie_pajamas_idle", "lie_pajamas_shake_leg", "lie_pajamas_flirt", "lie_pajamas_snap"];
 
 pub const PEEK_IDLE: &str = "stand_casual_peek_idle";
 const LOOP_MIX: f32 = 0.8;
@@ -249,7 +260,7 @@ impl Rig {
         let (own_eyes, arm_slots, lend, with_audio) = unsafe { rig_tables(data.c_ptr()) };
         let probe = unsafe { spSkeleton_create(data.c_ptr()) };
         let mut rig = Rig { ctl, pages, paths, k, _atlas: atlas, data, outfit: &CASUAL, bedding: false, worn: None, lend, own_eyes, arm_slots,
-            arm_start: HashMap::new(), probe, starts, sounds, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0, tuck_right: false, props: vec![], frame: None, seat_shift: 0.0 };
+            arm_start: HashMap::new(), probe, starts, sounds, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0, tuck_right: false, props: vec![], frame: None, seat_shift: 0.0, head_up: 0.0, held: false };
         rig.apply_outfit(&CASUAL);
         rig.idle();
         rig.load_pages(&rig.pages_for(&CASUAL))?;
@@ -337,6 +348,9 @@ impl Rig {
     }
 
     pub fn set_mix_duration(&mut self, entry: usize, d: f32) { unsafe { (*(entry as *mut spTrackEntry)).mixDuration = d } }
+    pub fn set_reverse(&mut self, entry: usize) { unsafe { (*(entry as *mut spTrackEntry)).reverse = 1 } }
+    /// The root hold for the lie_* loops (authored ~2000 units above the root): her thighs on the ground line.
+    pub fn lie_rest(&self) -> f32 { LIE_THIGH - self.data.y() }
     pub fn set_track_time(&mut self, entry: usize, t: f32) { unsafe { (*(entry as *mut spTrackEntry)).trackTime = t } }
 
     /// World position of a bone (after the last update).
@@ -428,6 +442,12 @@ impl Rig {
             (*sk).scaleX = if self.tuck_right || right_walk { -1.0 } else { 1.0 };
             if walking { let r = (*sk).root; (*r).x = (*(*r).data).x; }
         }
+        // life.js lifeTick: the seated / lying loops hold the root down; anything else gets it back
+        let hold = self.current(T_BODY).and_then(|(_, n)| if SIT_LOOPS.contains(&n.as_str()) { Some(SIT_DROP) } else if LIE_LOOPS.contains(&n.as_str()) { Some(self.lie_rest()) } else { None });
+        unsafe {
+            let r = (*sk).root;
+            match hold { Some(y) => { (*r).y = -y; self.held = true; } None if self.held => { (*r).y = 0.0; self.held = false; } None => {} }
+        }
         // root isn't keyed by any peek/idle animation: the lean is ours
         self.lean += (self.lean_to - self.lean) * (dt * 5.0).min(1.0);
         if self.lean.abs() > 0.05 || self.lean_to != 0.0 {
@@ -478,7 +498,7 @@ impl Rig {
     pub fn camera(&self, w: f64, h: f64) -> (f64, f64, f64) {
         let d = &self.data;
         let [fx, fy, fw, fh] = self.frame.unwrap_or([d.x(), d.y(), d.width(), d.height()]).map(|v| v as f64);
-        let zoom = (fw / w).max(fh * HEAD / h) * 1.04;
+        let zoom = (fw / w).max(fh * HEAD / (h - self.head_up)) * 1.04;   // sitting headroom doesn't rescale her
         let sx = self.ctl.skeleton.scale_x() as f64;
         (zoom, sx * (fx + fw / 2.0), fy + h * zoom / 2.0 - self.seat_shift as f64)
     }

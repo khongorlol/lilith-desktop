@@ -38,11 +38,11 @@ pub enum Input { Down(i32, i32), Up, Outfit(&'static str), Sys(&'static str) }
 #[derive(Debug, PartialEq)]
 pub enum Act { None, StartDrag { grab: (i32, i32) } }
 
-enum Then { Idle, Changed, WalkEnd(i32), EndChair, Snap, WokeUp }
+enum Then { Idle, Changed, WalkEnd(i32), EndChair, Snap, WokeUp, SatUp, LieUp }
 
 /// life.js activity: her chair (sofa) and her bed, each framed in a resized window.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Activity { Chair, Sleep, Waking }
+pub enum Activity { Chair, Sleep, Waking, Sit, Lie, Standing }
 const SOFA: &[&str] = &["stand_casual_to_sofa", "sit_casual_sofa_idle", "sit_casual_sofa_doubt", "sit_casual_get_off_sofa"];
 // The bed poses rest above the standing toe line: the frame is cut at the bed's bottom so it sits on the floor.
 const SLEEP: &[&str] = &["sleep_pajamas_lie_down", "sleep_pajamas_idle", "sleep_pajamas_mumble", "sleep_pajamas_rub_eyes", "sleep_pajamas_snap",
@@ -114,16 +114,21 @@ pub struct Pet {
     /// rig.frame changed: win.rs resizes the window (and poofs).
     pub frame_dirty: bool,
     last_touch: f64,            // last click on her (life.js lastInteraction)
+    /// Skeleton units the window should drop under her (sitting / lying on an edge); Some(0) = back. win.rs takes it
+    /// and answers with sit_moved.
+    pub sit_req: Option<f32>,
+    lie_hello: f64,
+    lie_sunk: bool,
 }
 
-enum Later { Comeback(i64), AfternoonNap(i64), Act(bool) }
+enum Later { Comeback(i64), AfternoonNap(i64), Act(u8) }
 
 impl Pet {
     pub fn new(seed: u64, talk: Talk) -> Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0 }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -291,7 +296,13 @@ impl Pet {
                         return;
                     }
                     Some(Activity::Sleep) => { self.disturb(rig); return; }
-                    Some(Activity::Waking) => return,
+                    Some(Activity::Waking | Activity::Standing) => return,
+                    Some(Activity::Sit | Activity::Lie) => {   // on the edge she stays put and talks from there
+                        let area = self.hit_area(rig, v, d.x, d.y);
+                        let s = self.talk.fire(area, None, false);
+                        if !self.apply(rig, s.map(|s| Said { act: None, ..s })) { self.talk.say_line(Filter::Any); }
+                        return;
+                    }
                     None => {}
                 }
                 if d.head > 0.0 { self.down = Some(d); self.start_pat(rig); self.down = None; self.stop_pat(rig); return; }   // a click on her head: one pat
@@ -347,12 +358,12 @@ impl Pet {
         let t = &evt["tool_input"];
         if ev != "PreToolUse" {   // Claude needs her: stop walking / wake up (asleep she stays in bed)
             if self.walk.take().is_some() { self.walk_step = 0; }
-            if self.activity == Some(Activity::Chair) { self.end_activity(rig); self.idle(rig); }   // asleep she sleeps on (pet.js seated)
+            if self.activity == Some(Activity::Chair) { self.end_activity(rig); self.idle(rig); }   // seated / asleep she stays (pet.js seated)
             self.dozing = false;
             if self.back_turned { self.back_turned = false; self.busy = false; }
         }
         let pj = std::ptr::eq(rig.outfit, &PAJAMAS) as usize;
-        let seated = matches!(self.activity, Some(Activity::Sleep | Activity::Waking));   // she talks from bed
+        let seated = matches!(self.activity, Some(Activity::Sleep | Activity::Waking | Activity::Sit | Activity::Lie | Activity::Standing));   // she talks from there
         let anim_for = move |k: &str| if seated { None } else { rig::CLAUDE_ANIM.iter().find(|(e, _)| *e == k).map(|(_, a)| a[pj]) };
         let c = Clock::now();
         self.talk.mem.note_late_work(&c);
@@ -571,6 +582,8 @@ impl Pet {
                         Then::EndChair => { self.end_activity(rig); self.idle(rig); }
                         Then::Snap => match rig.play("sleep_pajamas_snap", false) { Some(e) => self.then = Some((e, Then::WokeUp)), None => self.woke_up(rig) },
                         Then::WokeUp => self.woke_up(rig),
+                        Then::SatUp => { self.end_activity(rig); self.idle(rig); self.idle_timer = 8.0 + self.rand() * 10.0; }
+                        Then::LieUp => { self.end_activity(rig); self.stand_up_play(rig, "lie_pajamas_stand_up"); }
                     }
                 },
                 _ => { self.then = None; if self.change_to.is_some() { self.finish_change(rig, true); } }
@@ -581,7 +594,7 @@ impl Pet {
         for l in due {
             match l {
                 Later::Comeback(ms) => self.comeback(rig, ms),
-                Later::Act(sleep) => { self.idle(rig); if sleep { rig.apply_outfit(&PAJAMAS); self.go_sleep(rig); } else { rig.apply_outfit(&CASUAL); self.pull_chair(rig); } }
+                Later::Act(k) => { self.idle(rig); match k { 1 => { rig.apply_outfit(&PAJAMAS); self.go_sleep(rig); } 2 => self.sit_down(rig), 3 => { rig.apply_outfit(&PAJAMAS); self.lie_down(rig); } _ => { rig.apply_outfit(&CASUAL); self.pull_chair(rig); } } }
                 Later::AfternoonNap(ms) => {
                     let h = Clock::now().hour;
                     if !((12..17).contains(&h) && self.talk.say_line(Filter::Ids(&[1000228]))) { self.comeback(rig, ms); }   // "Lilith's just having an afternoon nap!"
@@ -618,6 +631,8 @@ impl Pet {
         pool.extend(bias.iter().copied().filter(|a| rig.has(a) && (a.contains("pajamas") != casual)));
         let idle_min = (self.t - self.last_touch) / 60.0;
         if p == "night" && !casual && !self.perched && idle_min > 3.0 && self.t > self.pillow_until && self.rand() < 0.5 && rig.has("sleep_pajamas_lie_down") { self.go_sleep(rig); return; }   // the bed goes on the floor, never on a title bar
+        if self.perched && self.rand() < 0.6 { if casual { self.sit_down(rig) } else { self.lie_down(rig) } return; }   // on a window: often sits (pajamas: lies) on its edge
+        if !casual && !self.perched && p != "night" && self.rand() < 0.15 { self.lie_down(rig); return; }   // pajamas, daytime: flops down on the floor
         let r = self.rand();
         // life.js: chair below 0.12, walk below 0.30. shortcut: no snack yet, that roll falls through to an action
         if casual && !self.perched && r < 0.12 && rig.has("stand_casual_to_sofa") { self.pull_chair(rig); return; }
@@ -663,8 +678,10 @@ impl Pet {
         let now = Clock::now().ms;
         match ev {
             "lock" | "suspend" => { self.locked = true; self.away_since.get_or_insert(now); }
-            "act-chair" if self.activity.is_none() && !self.tucked => { self.pending.push((self.t + 6.0, Later::Act(false))); }   // test aid (--act), after her greeting
-            "act-sleep" if self.activity.is_none() && !self.tucked => { self.pending.push((self.t + 6.0, Later::Act(true))); }
+            "act-chair" | "act-sleep" | "act-sit" | "act-lie" if self.activity.is_none() && !self.tucked => {   // test aid (--act), after her greeting
+                let k = match ev { "act-sleep" => 1, "act-sit" => 2, "act-lie" => 3, _ => 0 };
+                self.pending.push((self.t + 6.0, Later::Act(k)));
+            }
             "unlock" | "resume" => { self.locked = false; if let Some(a) = self.away_since { self.back(rig, now - a); } }
             _ => {}
         }
@@ -918,20 +935,70 @@ impl Pet {
 
     fn woke_up(&mut self, rig: &mut Rig) {
         self.end_activity(rig);
-        // life.js standUpPlay: the stand-up starts at bed height, so it plays from the moment she's on her feet
-        let n = "sleep_pajamas_stand_up";
+        self.stand_up_play(rig, "sleep_pajamas_stand_up");
+        let s = self.talk.fire("WakeUp", None, false);
+        self.apply(rig, s.map(|s| Said { act: None, ..s }));
+    }
+
+    /// life.js standUpPlay: a stand-up starts at bed / lying height, so it plays from the moment she's on her feet.
+    fn stand_up_play(&mut self, rig: &mut Rig, n: &str) {
         let at = rig.on_feet_at(n);
         match rig.play(n, false) {
             Some(e) => { rig.set_mix_duration(e, 0.0); rig.set_track_time(e, at); self.busy = true; self.then = Some((e, Then::Idle)); }
             None => self.idle(rig),
         }
-        let s = self.talk.fire("WakeUp", None, false);
-        self.apply(rig, s.map(|s| Said { act: None, ..s }));
+    }
+
+    /// life.js sitDown: on a window's title bar her legs dangle over it; the window drops by SIT_DROP first.
+    fn sit_down(&mut self, rig: &mut Rig) {
+        if !self.perched || !std::ptr::eq(rig.outfit, &CASUAL) || !rig.has("stand_casual_sit_down") { return self.idle(rig); }
+        self.activity = Some(Activity::Sit);
+        self.busy = true;
+        self.then = None;
+        self.act_at = self.t + 240.0 + self.rand() * 360.0;   // sits 4-10 min
+        self.sit_req = Some(rig::SIT_DROP);
+    }
+
+    /// Pajamas have no sit poses: she lies on her front (life.js lieDown), on a title bar or on the floor. Snap-vanish
+    /// into the pose; the window sinks once she's gone.
+    fn lie_down(&mut self, rig: &mut Rig) {
+        if !std::ptr::eq(rig.outfit, &PAJAMAS) || !rig.has("lie_pajamas_idle") { return self.idle(rig); }
+        self.activity = Some(Activity::Lie);
+        self.busy = true;
+        self.then = None;
+        self.act_at = self.t + 240.0 + self.rand() * 360.0;
+        self.act_check = self.t + 9.0;
+        self.lie_hello = self.t + 4.5;
+        self.lie_sunk = false;
+        rig.ctl.animation_state.set_empty_animation(T_FACE, 0.2);
+        let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, "stand_pajamas_snap", false);
+        let e = rig.ctl.animation_state.add_animation_by_name(T_BODY, "lie_pajamas_idle", true, 0.0).ok().map(|e| e.c_ptr() as usize);
+        if let Some(e) = e { rig.set_mix_duration(e, 0.0); }   // vanished by then: no blend
+    }
+
+    /// win.rs moved the window for sit_req (ok: there was an edge / floor under her).
+    pub fn sit_moved(&mut self, rig: &mut Rig, ok: bool) {
+        match self.activity {
+            Some(Activity::Sit) if !ok => { self.activity = None; self.perched = false; self.idle(rig); }   // not on a window after all
+            Some(Activity::Sit) => {
+                rig.ctl.animation_state.set_empty_animation(T_FACE, 0.2);
+                let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, "stand_casual_sit_down", false);
+                let _ = rig.ctl.animation_state.add_animation_by_name(T_BODY, "sit_casual_idle", true, 0.0);
+                self.act_check = self.t + 9.0;
+            }
+            _ => {}
+        }
+    }
+
+    fn fidget(rig: &mut Rig, anim: &str, back: &str) {
+        let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, anim, false);
+        let _ = rig.ctl.animation_state.add_animation_by_name(T_BODY, back, true, 0.0);
     }
 
     /// life.js endActivity: props off, standing frame back. The caller decides what she does next.
     pub fn end_activity(&mut self, rig: &mut Rig) {
-        if self.activity.take().is_none() { return; }
+        let Some(a) = self.activity.take() else { return };
+        if matches!(a, Activity::Sit | Activity::Lie | Activity::Standing) || rig.seat_shift != 0.0 { self.sit_req = Some(0.0); }
         rig.props.clear();
         let o = rig.outfit;
         rig.apply_outfit(o);
@@ -954,6 +1021,36 @@ impl Pet {
                         self.sleep_move(rig, "sleep_pajamas_mumble");
                         if self.rand() < 0.4 { let s = self.talk.fire("Sleep", None, true); self.apply(rig, s.map(|s| Said { act: None, ..s })); }
                     }
+                }
+            }
+            Some(Activity::Sit) if self.t >= self.act_check => {
+                self.act_check = self.t + 9.0;
+                let body = rig.current(T_BODY).map(|c| c.1).unwrap_or_default();
+                if body == "stand_casual_sit_down" { return; }
+                if self.t >= self.act_at {   // the sit-down played backwards, then back to a normal window position
+                    self.activity = Some(Activity::Standing);
+                    match rig.play("stand_casual_sit_down", false) { Some(e) => { rig.set_reverse(e); self.then = Some((e, Then::SatUp)); } None => { self.end_activity(rig); self.idle(rig); } }
+                } else if self.rand() < 0.5 {
+                    let a = if self.rand() < 0.85 || self.t < self.look_until { "sit_casual_shake_leg" } else { "sit_casual_turnhead" };   // the head turn just once in a while
+                    Self::fidget(rig, a, "sit_casual_idle");
+                }
+            }
+            Some(Activity::Lie) => {
+                if !self.lie_sunk && rig.current(T_BODY).is_some_and(|c| c.1 == "lie_pajamas_idle") {   // appeared lying: thighs on the line, hand and hair over it
+                    self.lie_sunk = true;
+                    self.sit_req = Some(rig::LIE_THIGH - rig::LIE_HAIR);
+                }
+                if self.lie_hello > 0.0 && self.t >= self.lie_hello { self.lie_hello = -1.0; let s = self.talk.fire("PajamasIdleLie", None, false); self.apply(rig, s.map(|s| Said { act: None, ..s })); }
+                if self.t < self.act_check { return; }
+                self.act_check = self.t + 9.0;
+                let body = rig.current(T_BODY).map(|c| c.1).unwrap_or_default();
+                if !body.starts_with("lie_") { return; }
+                if self.t >= self.act_at {   // snap-vanish from the edge, fade in getting up
+                    self.activity = Some(Activity::Standing);
+                    match rig.play("lie_pajamas_snap", false) { Some(e) => self.then = Some((e, Then::LieUp)), None => { self.end_activity(rig); self.idle(rig); } }
+                } else if body == "lie_pajamas_idle" && self.rand() < 0.4 {
+                    let a = if self.adult && self.rand() < 0.4 { "lie_pajamas_flirt" } else { "lie_pajamas_shake_leg" };
+                    Self::fidget(rig, a, "lie_pajamas_idle");
                 }
             }
             _ => {}
@@ -1118,5 +1215,40 @@ mod tests {
         eprintln!("stand_up on feet at {at}");
         step(&mut pet, &mut rig, 600, (0, 0));
         assert_eq!(rig.current(T_BODY).unwrap().1, PAJAMAS.idle);
+        // lying on the floor (pajamas): snap-vanish, the window sinks under her, root held; gets up standing
+        let root_y = |rig: &Rig| unsafe { (*(*rig.ctl.skeleton.c_ptr()).root).y };
+        pet.lie_down(&mut rig);
+        for _ in 0..600 { step(&mut pet, &mut rig, 1, (0, 0)); if pet.sit_req.is_some() { break; } }
+        assert_eq!(pet.sit_req.take(), Some(rig::LIE_THIGH - rig::LIE_HAIR));
+        pet.sit_moved(&mut rig, true);
+        step(&mut pet, &mut rig, 2, (0, 0));
+        assert_eq!(root_y(&rig), -(rig::LIE_THIGH - rig.data.y()));
+        (pet.act_at, pet.act_check) = (pet.t, pet.t);
+        let mut up = false;
+        for _ in 0..900 { step(&mut pet, &mut rig, 1, (0, 0)); if rig.current(T_BODY).is_some_and(|c| c.1 == "lie_pajamas_stand_up") { up = true; break; } }
+        assert!(up && pet.activity.is_none() && pet.sit_req == Some(0.0));
+        pet.sit_req = None;
+        step(&mut pet, &mut rig, 2, (0, 0));
+        assert_eq!(root_y(&rig), 0.0);
+        step(&mut pet, &mut rig, 600, (0, 0));
+        assert_eq!(rig.current(T_BODY).unwrap().1, PAJAMAS.idle);
+        // sitting on a title bar (casual): the window drops first, then sit-down and the held sit loop; stands back up
+        rig.apply_outfit(&CASUAL);
+        pet.idle(&mut rig);
+        pet.perched = true;
+        pet.sit_down(&mut rig);
+        assert_eq!(pet.sit_req.take(), Some(rig::SIT_DROP));
+        pet.sit_moved(&mut rig, true);
+        assert_eq!(rig.current(T_BODY).unwrap().1, "stand_casual_sit_down");
+        step(&mut pet, &mut rig, 600, (0, 0));
+        assert!(rig.current(T_BODY).unwrap().1.starts_with("sit_casual_"));
+        assert_eq!(root_y(&rig), -rig::SIT_DROP);
+        pet.act_at = pet.t;
+        pet.act_check = pet.t;
+        step(&mut pet, &mut rig, 2, (0, 0));
+        assert_eq!(pet.activity, Some(Activity::Standing));
+        for _ in 0..900 { step(&mut pet, &mut rig, 1, (0, 0)); if pet.activity.is_none() { break; } }
+        assert_eq!(pet.sit_req, Some(0.0));
+        assert_eq!(rig.current(T_BODY).unwrap().1, CASUAL.idle);
     }
 }

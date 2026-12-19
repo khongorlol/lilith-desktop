@@ -321,7 +321,7 @@ pub fn run() -> std::result::Result<(), String> {
     log(&format!("start {}x{} at {},{} scale {scale}", w, h, bounds.left, bounds.top));
     crate::menu::add_tray(hwnd);
     if let Some(t) = arg("--chat") { s.chat_in.lock().unwrap().push(t); }   // test aid: one chat line at start, as if typed
-    match arg("--act").as_deref() { Some("chair") => s.input.lock().unwrap().push(pet::Input::Sys("act-chair")), Some("sleep") => s.input.lock().unwrap().push(pet::Input::Sys("act-sleep")), _ => {} }   // test aid
+    match arg("--act").as_deref() { Some("chair") => s.input.lock().unwrap().push(pet::Input::Sys("act-chair")), Some("sleep") => s.input.lock().unwrap().push(pet::Input::Sys("act-sleep")), Some("lie") => s.input.lock().unwrap().push(pet::Input::Sys("act-lie")), Some("sit") => s.input.lock().unwrap().push(pet::Input::Sys("act-sit")), _ => {} }   // test aid
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
         if RegisterHotKey(Some(hwnd), HOTKEY_TUCK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C' as u32).is_err() { log("Ctrl+Alt+C is taken by another app"); }
@@ -381,6 +381,7 @@ fn upload(gfx: &mut Gfx, rig: &mut rig::Rig) -> std::result::Result<usize, Strin
 
 /// Ok(true): start over at the window's new size (menu: size / screen / quality).
 const POOF_HIDE: f64 = 0.15;
+const SIT_HEADROOM: f64 = 0.2;   // main.js: extra headroom while sitting, as a fraction of her height
 const POOF_FADE: f64 = 0.25;
 
 /// main.js demo-frame: rig.frame set -> a window that keeps her scale, right edge kept, bottom on the work area's floor;
@@ -417,6 +418,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let (mut h, normal_h) = (h, h);
     let mut normal_rect: Option<RECT> = None;   // the standing window while a wide pose (sofa, bed) is framed
     let mut poof = 9.0f64;   // seconds since the window jumped for a new frame
+    let (mut sit_px, mut sit_up) = (0i32, 0i32);   // sitting / lying on an edge: window px below the ledge, px of headroom added on top
     let t0 = Instant::now();
     let scale_tex = rig::texture_scale(h as f64, QUALITY.load(SeqCst));
     let mut rig = rig::Rig::load(&rip_dir(), scale_tex)?;
@@ -551,6 +553,33 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 s.dragging.store(false, SeqCst);
                 drop_now = true;
             }
+        }
+        if drop_now && matches!(pet.activity, Some(pet::Activity::Sit | pet::Activity::Lie | pet::Activity::Standing)) { pet.end_activity(&mut rig); pet.idle(&mut rig); }   // her ledge went away
+        // sitting / lying on an edge (main.js 'sit'): the window hangs below the ledge, taller by the headroom her
+        // standing pose needs while she sits down; the camera keeps the ledge under her
+        if let Some(units) = pet.sit_req.take() {
+            let wa = work_area_at(hwnd);
+            let lying = pet.activity == Some(pet::Activity::Lie);
+            let ledge = perch.and_then(|(id, _)| wins.iter().find(|r| r.id == id)).map(|r| r.y as i32)
+                .or_else(|| (lying && fall.is_none() && !s.dragging.load(SeqCst)).then_some(wa.bottom));
+            let (x, y) = (s.win_x.load(SeqCst), s.win_y.load(SeqCst));
+            let px = (units as f64 / zoom).round() as i32;
+            let ok = px > 0 && ledge.is_some();
+            let (npx, nup) = if ok { (px, if perch.is_some() { px + (normal_h as f64 * SIT_HEADROOM) as i32 } else { 0 }) } else { (0, 0) };
+            if (npx, nup) != (sit_px, sit_up) {
+                let top = ledge.map_or(y + sit_up - sit_px, |l| l - normal_h as i32) + npx - nup;   // standing top + drop - headroom
+                h = normal_h + nup as u32;
+                unsafe { let _ = SetWindowPos(hwnd, None, x, top, w as i32, h as i32, SWP_NOZORDER | SWP_NOACTIVATE); }
+                s.win_y.store(top, SeqCst);
+                prev_pos = (x, top);
+                gfx.resize(w, h).map_err(|e| format!("resize: {e}"))?;
+                (sit_px, sit_up) = (npx, nup);
+                if s.dragging.load(SeqCst) { s.grab_x.store(s.grab_x.load(SeqCst).min(w as i32 / 2), SeqCst); s.grab_y.store(h as i32 / 3, SeqCst); } else { poof = 0.0; }
+                log(&format!("seat {npx} px below the ledge, headroom {nup} px"));
+            }
+            rig.seat_shift = if ok { units } else { 0.0 };
+            rig.head_up = sit_up as f64;
+            if units > 0.0 { pet.sit_moved(&mut rig, ok); }
         }
         // released or perch lost: fall onto the nearest title bar under her feet, else the floor of the screen she's on
         if drop_now {
@@ -720,6 +749,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 perch = None;
                 pet.tuck_start(&mut rig, on);
                 if std::mem::take(&mut pet.frame_dirty) { rig.frame = None; normal_rect = None; }   // the tuck move sets the size itself
+                if pet.sit_req.take().is_some() { rig.seat_shift = 0.0; rig.head_up = 0.0; (sit_px, sit_up) = (0, 0); }
                 s.tucked.store(on, SeqCst);
                 tuck_anim = Some(TuckAnim { on, t: 0.0, to, right, moved: false });
             }
@@ -755,7 +785,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 else {
                     match wins.iter().find(|r| r.id == id) {
                         Some(r) if !r.max => {
-                            let (nx, ny) = (r.x as i32 + dx, r.y as i32 - h as i32);
+                            let (nx, ny) = (r.x as i32 + dx, r.y as i32 + sit_px - h as i32);
                             if (nx, ny) != (s.win_x.load(SeqCst), s.win_y.load(SeqCst)) {
                                 unsafe { let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); }
                                 s.win_x.store(nx, SeqCst);
