@@ -222,6 +222,7 @@ name = "lilith-app"
 version = "2.0.0-alpha.0"
 dependencies = [
  "chrono",
+ "lilith-cc",
  "lilith-core",
  "lilith-life",
  "png",

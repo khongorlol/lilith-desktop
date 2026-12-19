@@ -190,6 +190,12 @@ pub struct Rig {
     lean: f32,
     pub lean_to: f32,
     tuck_right: bool,
+    /// Prop skins on top of the outfit (sofa, bedding) while a routine uses them (demo.js skinsFor).
+    pub props: Vec<&'static str>,
+    /// Wide poses (sofa, bed) are framed in a resized window: (x, y, w, h) skeleton units. None = standing frame.
+    pub frame: Option<[f32; 4]>,
+    /// Skeleton units the camera moves up (sitting on a window's edge: the window drops by the same amount).
+    pub seat_shift: f32,
 }
 
 pub const PEEK_IDLE: &str = "stand_casual_peek_idle";
@@ -243,7 +249,7 @@ impl Rig {
         let (own_eyes, arm_slots, lend, with_audio) = unsafe { rig_tables(data.c_ptr()) };
         let probe = unsafe { spSkeleton_create(data.c_ptr()) };
         let mut rig = Rig { ctl, pages, paths, k, _atlas: atlas, data, outfit: &CASUAL, bedding: false, worn: None, lend, own_eyes, arm_slots,
-            arm_start: HashMap::new(), probe, starts, sounds, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0, tuck_right: false };
+            arm_start: HashMap::new(), probe, starts, sounds, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0, tuck_right: false, props: vec![], frame: None, seat_shift: 0.0 };
         rig.apply_outfit(&CASUAL);
         rig.idle();
         rig.load_pages(&rig.pages_for(&CASUAL))?;
@@ -282,8 +288,8 @@ impl Rig {
         self.outfit = o;
         let mut skin = Skin::new("combined");
         let pj = std::ptr::eq(o, &PAJAMAS);
-        let extra = if pj && self.bedding { &["default/bedding"][..] } else { &[] };
-        for name in o.skins.iter().chain(extra) {
+        let extra: Vec<&str> = if pj && self.bedding { vec!["default/bedding"] } else { vec![] };
+        for name in o.skins.iter().chain(&extra).chain(&self.props) {
             match self.data.find_skin(name) { Some(sk) => unsafe { skin.add_skin(&sk) }, None => crate::log_line(&format!("missing skin {name}")) }
         }
         if pj { unsafe { skin.add_skin(&self.lend) }; }
@@ -331,6 +337,7 @@ impl Rig {
     }
 
     pub fn set_mix_duration(&mut self, entry: usize, d: f32) { unsafe { (*(entry as *mut spTrackEntry)).mixDuration = d } }
+    pub fn set_track_time(&mut self, entry: usize, t: f32) { unsafe { (*(entry as *mut spTrackEntry)).trackTime = t } }
 
     /// World position of a bone (after the last update).
     pub fn bone(&self, name: &str) -> Option<(f64, f64)> {
@@ -470,9 +477,89 @@ impl Rig {
     /// Camera framing from pet.js frameRender: (zoom = units per pixel, centre x, centre y) for a W x H px window.
     pub fn camera(&self, w: f64, h: f64) -> (f64, f64, f64) {
         let d = &self.data;
-        let zoom = (d.width() as f64 / w).max(d.height() as f64 * HEAD / h) * 1.04;
+        let [fx, fy, fw, fh] = self.frame.unwrap_or([d.x(), d.y(), d.width(), d.height()]).map(|v| v as f64);
+        let zoom = (fw / w).max(fh * HEAD / h) * 1.04;
         let sx = self.ctl.skeleton.scale_x() as f64;
-        (zoom, sx * (d.x() as f64 + d.width() as f64 / 2.0), d.y() as f64 + h * zoom / 2.0)
+        (zoom, sx * (fx + fw / 2.0), fy + h * zoom / 2.0 - self.seat_shift as f64)
+    }
+
+    /// Units per window px at the standing frame (demo.js unitsPerDip): a framed window keeps her scale.
+    pub fn units_per_px(&self, w: f64, h: f64) -> f64 { (self.data.width() as f64 / w).max(self.data.height() as f64 * HEAD / h) }
+
+    /// Union of these animations' bounds (9 samples each) with the worn skin; rest: the pose whose lowest point is
+    /// the floor (life.js frameFor). None when they fit the standing frame.
+    pub fn bounds_of(&mut self, anims: &[&str], rest: Option<&str>) -> Option<[f32; 4]> {
+        let f = self.sample_bounds(anims)?;
+        let d = &self.data;
+        let pad = 1.15;
+        if f[0] >= d.x() - d.width() * (pad - 1.0) && f[0] + f[2] <= d.x() + d.width() * pad && f[1] >= d.y() - 50.0 && f[1] + f[3] <= d.y() + d.height() * pad { return None; }
+        match rest.and_then(|r| self.sample_bounds(&[r])) {
+            Some(g) if g[1] > f[1] => Some([f[0], g[1], f[2], f[3] - (g[1] - f[1])]),
+            _ => Some(f),
+        }
+    }
+
+    /// The lowest point per sample (life.js onFeetAt): the time from which her toes stay on the toe line.
+    pub fn on_feet_at(&mut self, anim: &str) -> f32 {
+        let Some(a) = self.find_anim(anim) else { return 0.0 };
+        const N: usize = 40;
+        let dur = unsafe { (*a).duration };
+        let low: Vec<f32> = (0..=N).map(|i| self.pose_bounds(a, dur * i as f32 / N as f32).map_or(f32::MAX, |b| b[1])).collect();
+        let y = self.data.y();
+        let mut k = N;
+        while k > 0 && (low[k - 1] - y).abs() < 15.0 { k -= 1; }
+        (dur * k as f32 / N as f32).min(dur * 0.9)
+    }
+
+    fn find_anim(&self, name: &str) -> Option<*mut spAnimation> {
+        let c = CString::new(name).ok()?;
+        let a = unsafe { spSkeletonData_findAnimation(self.data.c_ptr(), c.as_ptr()) };
+        (!a.is_null()).then_some(a)
+    }
+
+    fn sample_bounds(&mut self, anims: &[&str]) -> Option<[f32; 4]> {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for n in anims {
+            let Some(a) = self.find_anim(n) else { continue };
+            let dur = unsafe { (*a).duration };
+            for i in 0..=8 {
+                if let Some(b) = self.pose_bounds(a, dur * i as f32 / 8.0) { x0 = x0.min(b[0]); y0 = y0.min(b[1]); x1 = x1.max(b[0] + b[2]); y1 = y1.max(b[1] + b[3]); }
+            }
+        }
+        (x0 < x1).then_some([x0, y0, x1 - x0, y1 - y0])
+    }
+
+    /// Bounds of every visible attachment of the probe skeleton posed at time t (worn skin).
+    fn pose_bounds(&mut self, a: *mut spAnimation, t: f32) -> Option<[f32; 4]> {
+        let sk = self.probe;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut v = vec![0f32; 64];
+        unsafe {
+            (*sk).skin = std::ptr::null_mut();
+            spSkeleton_setSkin(sk, (*self.ctl.skeleton.c_ptr()).skin);
+            spSkeleton_setToSetupPose(sk);
+            spSkeleton_setSlotsToSetupPose(sk);
+            spAnimation_apply(a, sk, 0.0, t, 0, std::ptr::null_mut(), std::ptr::null_mut(), 1.0, SP_MIX_BLEND_SETUP, SP_MIX_DIRECTION_IN);
+            spSkeleton_updateWorldTransform(sk, SP_PHYSICS_UPDATE);
+            for i in 0..(*sk).slotsCount as usize {
+                let slot = *(*sk).slots.add(i);
+                let at = (*slot).attachment;
+                if at.is_null() || (*(*slot).bone).active == 0 { continue; }
+                let n = match (*at).type_0 {
+                    SP_ATTACHMENT_REGION => { spRegionAttachment_computeWorldVertices(at as *mut spRegionAttachment, slot, v.as_mut_ptr(), 0, 2); 8 }
+                    SP_ATTACHMENT_MESH | SP_ATTACHMENT_LINKED_MESH => {
+                        let va = at as *mut spVertexAttachment;
+                        let n = (*va).worldVerticesLength as usize;
+                        if v.len() < n { v.resize(n, 0.0); }
+                        spVertexAttachment_computeWorldVertices(va, slot, 0, n as i32, v.as_mut_ptr(), 0, 2);
+                        n
+                    }
+                    _ => 0,
+                };
+                for p in v[..n].chunks_exact(2) { x0 = x0.min(p[0]); y0 = y0.min(p[1]); x1 = x1.max(p[0]); y1 = y1.max(p[1]); }
+            }
+        }
+        (x0 < x1).then_some([x0, y0, x1 - x0, y1 - y0])
     }
 }
 

@@ -321,6 +321,7 @@ pub fn run() -> std::result::Result<(), String> {
     log(&format!("start {}x{} at {},{} scale {scale}", w, h, bounds.left, bounds.top));
     crate::menu::add_tray(hwnd);
     if let Some(t) = arg("--chat") { s.chat_in.lock().unwrap().push(t); }   // test aid: one chat line at start, as if typed
+    match arg("--act").as_deref() { Some("chair") => s.input.lock().unwrap().push(pet::Input::Sys("act-chair")), Some("sleep") => s.input.lock().unwrap().push(pet::Input::Sys("act-sleep")), _ => {} }   // test aid
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
         if RegisterHotKey(Some(hwnd), HOTKEY_TUCK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C' as u32).is_err() { log("Ctrl+Alt+C is taken by another app"); }
@@ -379,6 +380,33 @@ fn upload(gfx: &mut Gfx, rig: &mut rig::Rig) -> std::result::Result<usize, Strin
 }
 
 /// Ok(true): start over at the window's new size (menu: size / screen / quality).
+const POOF_HIDE: f64 = 0.15;
+const POOF_FADE: f64 = 0.25;
+
+/// main.js demo-frame: rig.frame set -> a window that keeps her scale, right edge kept, bottom on the work area's floor;
+/// None -> back to the standing window.
+fn reframe(hwnd: HWND, s: &Shared, rig: &rig::Rig, gfx: &mut Gfx, (w, h): (&mut u32, &mut u32), normal: &mut Option<RECT>, (nw, nh): (u32, u32)) -> std::result::Result<(), String> {
+    let r = match rig.frame {
+        Some(f) => {
+            let cur = RECT { left: s.win_x.load(SeqCst), top: s.win_y.load(SeqCst), right: s.win_x.load(SeqCst) + *w as i32, bottom: s.win_y.load(SeqCst) + *h as i32 };
+            let n = *normal.get_or_insert(cur);
+            let u = rig.units_per_px(nw as f64, nh as f64);
+            let wa = work_area_at(hwnd);
+            let fw = ((f[2] as f64 / u).round() as i32).min(wa.right - wa.left);
+            let fh = ((f[3] as f64 * rig::HEAD / u).round() as i32).min(wa.bottom - wa.top);
+            let x = (n.right - fw).max(wa.left).min(wa.right - fw);
+            RECT { left: x, top: wa.bottom - fh, right: x + fw, bottom: wa.bottom }
+        }
+        None => match normal.take() { Some(n) => n, None => return Ok(()) },
+    };
+    log(&format!("frame {} -> {},{} {}x{}", if rig.frame.is_some() { "wide" } else { "standing" }, r.left, r.top, r.right - r.left, r.bottom - r.top));
+    unsafe { let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE); }
+    s.win_x.store(r.left, SeqCst);
+    s.win_y.store(r.top, SeqCst);
+    (*w, *h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+    gfx.resize(*w, *h).map_err(|e| format!("resize: {e}"))
+}
+
 fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let hwnd = HWND(s.hwnd.load(SeqCst) as usize as _);
     s.reload.store(false, SeqCst);
@@ -386,6 +414,9 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     unsafe { let _ = GetWindowRect(hwnd, &mut r); }
     let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
     let (mut w, normal_w) = (w, w);
+    let (mut h, normal_h) = (h, h);
+    let mut normal_rect: Option<RECT> = None;   // the standing window while a wide pose (sofa, bed) is framed
+    let mut poof = 9.0f64;   // seconds since the window jumped for a new frame
     let t0 = Instant::now();
     let scale_tex = rig::texture_scale(h as f64, QUALITY.load(SeqCst));
     let mut rig = rig::Rig::load(&rip_dir(), scale_tex)?;
@@ -632,6 +663,16 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             s.grab_y.store(grab.1, SeqCst);
             s.dragging.store(true, SeqCst);
         }
+        // sofa / bed: a window sized to the pose, feet still on the floor; she vanishes for the jump (pet.js poof)
+        if std::mem::take(&mut pet.frame_dirty) && tuck_anim.is_none() {
+            reframe(hwnd, s, &rig, &mut gfx, (&mut w, &mut h), &mut normal_rect, (normal_w, normal_h))?;
+            perch = None;
+            prev_pos = (s.win_x.load(SeqCst), s.win_y.load(SeqCst));
+            if s.dragging.load(SeqCst) { s.grab_x.store(w as i32 / 2, SeqCst); s.grab_y.store(h as i32 / 3, SeqCst); }   // picked up off the sofa / out of bed: held by her middle
+            else { poof = 0.0; }
+        }
+        poof += dt;
+        if tuck_anim.is_none() { alpha = ((poof - POOF_HIDE) / POOF_FADE).clamp(0.0, 1.0) as f32; }
         // walk: root motion moves the window; she stops at the screen edge (main.js walk-step)
         let step = std::mem::take(&mut pet.walk_step);
         if step != 0 {
@@ -670,14 +711,15 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 let (x, y) = (s.win_x.load(SeqCst), s.win_y.load(SeqCst));
                 let (to, right) = if on {
                     tuck_return = Some((x, y));
-                    tuck_rect(x + w as i32 / 2, y + h as i32 / 2, h as i32)
+                    tuck_rect(x + w as i32 / 2, y + h as i32 / 2, normal_h as i32)
                 } else {
                     let (rx, ry) = tuck_return.unwrap_or((x, y));
-                    (untuck_rect(rx, ry, normal_w as i32, h as i32), false)
+                    (untuck_rect(rx, ry, normal_w as i32, normal_h as i32), false)
                 };
                 if on && auto { auto_tucked = true; }
                 perch = None;
                 pet.tuck_start(&mut rig, on);
+                if std::mem::take(&mut pet.frame_dirty) { rig.frame = None; normal_rect = None; }   // the tuck move sets the size itself
                 s.tucked.store(on, SeqCst);
                 tuck_anim = Some(TuckAnim { on, t: 0.0, to, right, moved: false });
             }
@@ -692,6 +734,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 s.win_y.store(r.top, SeqCst);
                 prev_pos = (r.left, r.top);   // a teleport, not motion: no hair swing
                 w = (r.right - r.left) as u32;
+                h = (r.bottom - r.top) as u32;
                 gfx.resize(w, h).map_err(|e| format!("resize: {e}"))?;
                 pet.tuck_done(&mut rig, a.on, a.right);
             }
