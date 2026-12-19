@@ -5,6 +5,7 @@
 
 mod audio;
 mod chat;
+mod mcp;
 mod motion;
 mod pet;
 mod rig;

@@ -15,10 +15,10 @@ struct Shown { text: String, at: f64, until: Option<f64>, action: Option<String>
 
 /// A chip in her bubble (dialogue.js chips): your reply to her line, or a talk-menu topic (a player line id).
 #[derive(Clone, Debug)]
-pub enum Chip { Reply(i64), Topic(i64) }
+pub enum Chip { Reply(i64), Topic(i64), Answer(u16, String) }
 
 /// What a chip click asks the pet to do.
-pub enum Picked { Said(Said), Music, Nothing }
+pub enum Picked { Said(Said), Music, Answer(u16, String), Nothing }
 
 pub struct Talk {
     pub lines: Lines,
@@ -112,6 +112,13 @@ impl Talk {
         true
     }
 
+    /// lilith-mcp lilith_ask: Claude's question with your choices as chips (2 minutes, like the tool waits).
+    pub fn ask(&mut self, question: &str, choices: &[String], port: u16) {
+        self.chain = None;
+        self.show(question, 120_000.0);
+        if let Some(s) = self.shown.as_mut() { s.chips = choices.iter().map(|c| (c.clone(), Chip::Answer(port, c.clone()))).collect(); }
+    }
+
     /// A chip was clicked.
     pub fn pick(&mut self, i: usize) -> Picked {
         let Some((_, c)) = self.shown.as_mut().and_then(|s| s.chips.get(i).cloned()) else { return Picked::Nothing };
@@ -124,6 +131,7 @@ impl Talk {
                 let p = g.run(next, &mut self.mem, &x);
                 Picked::Said(self.run(p))
             }
+            Chip::Answer(port, a) => Picked::Answer(port, a),
             Chip::Topic(id) => {
                 let Some(g) = self.graph.as_ref() else { return Picked::Nothing };
                 let Some(p) = g.players.iter().find(|p| p.id == id).cloned() else { return Picked::Nothing };

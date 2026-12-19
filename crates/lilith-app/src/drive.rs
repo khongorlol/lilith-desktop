@@ -21,14 +21,20 @@ fn find_claude() -> Option<PathBuf> {
 
 /// Lilith's notes for Claude (appended to its system prompt).
 const SYSTEM: &str = "You are being driven through Lilith, a desktop companion. The user types to you through her chat box \
-and sees your replies in her speech bubble, so keep replies short and plain. Permission prompts reach the user as a Yes/No box.";
+and sees your replies in her speech bubble, so keep replies short and plain. Permission prompts reach the user as an Allow / Deny card. \
+The lilith_* tools let you make her say a line, emote, ask the user a multiple-choice question, or get their attention.";
 
 impl Drive {
-    pub fn start(dir: &Path, resume: Option<String>, tx: Sender<DriveEv>) -> Result<Drive, String> {
+    /// port: her hook receiver, which lilith-mcp (this exe with --mcp) reports to.
+    pub fn start(dir: &Path, resume: Option<String>, port: u16, tx: Sender<DriveEv>) -> Result<Drive, String> {
         let exe = find_claude().ok_or("Claude Code (claude) is not on PATH")?;
         let prompt = crate::menu::dir().join("lilith-cc.md");
         std::fs::write(&prompt, SYSTEM).map_err(|e| e.to_string())?;
-        let args = drive_args(&DriveOpts { mcp_config: None, system_prompt_file: prompt, resume });
+        let mcp = crate::menu::dir().join("lilith-mcp.json");
+        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        let cfg = serde_json::json!({ "mcpServers": { "lilith": { "command": me.display().to_string(), "args": ["--mcp", port.to_string()] } } });
+        std::fs::write(&mcp, cfg.to_string()).map_err(|e| e.to_string())?;
+        let args = drive_args(&DriveOpts { mcp_config: Some(mcp), system_prompt_file: prompt, resume });
         let mut c = Command::new(&exe);
         c.args(&args).current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); }   // CREATE_NO_WINDOW

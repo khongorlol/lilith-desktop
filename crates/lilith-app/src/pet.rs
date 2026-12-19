@@ -473,6 +473,7 @@ impl Pet {
             return match self.talk.pick(i) {
                 crate::talk::Picked::Said(s) => { self.apply(rig, Some(s)); None }
                 crate::talk::Picked::Music => Some("music".into()),
+                crate::talk::Picked::Answer(port, a) => Some(format!("answer:{port}:{a}")),
                 crate::talk::Picked::Nothing => None,
             };
         }
@@ -507,6 +508,25 @@ impl Pet {
         self.talk.show(&text, (text.chars().count() as f64 * 70.0).max(5000.0));
     }
     pub fn chat_error(&mut self, rig: &mut Rig, msg: &str) { Self::mouth(rig, false); self.talk.show(msg, 8000.0); }
+
+    /// lilith-mcp: Claude asked her to say, emote, ask or notify (Drive sessions only).
+    pub fn on_mcp(&mut self, rig: &mut Rig, e: &serde_json::Value) {
+        let s = |k: &str| e[k].as_str().unwrap_or("").to_owned();
+        match e["tool"].as_str().unwrap_or("") {
+            "say" => self.talk.show_default(&s("text")),
+            "emote" => {
+                if self.busy || self.dragging || self.tucked || self.activity.is_some() { return; }
+                let a = rig::MOOD_ANIM.iter().find(|(k, _)| *k == s("name")).map(|(_, a)| a[std::ptr::eq(rig.outfit, &PAJAMAS) as usize]);
+                if let Some(a) = a { self.play(rig, a); }
+            }
+            "notify" => { self.talk.show_action(&format!("{}\n{}", s("title"), s("body")).trim().to_owned(), 0.0, "dismiss"); self.talk.attention_voice(); }
+            "ask" => {
+                let choices: Vec<String> = e["choices"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).map(str::to_owned).collect();
+                if let Some(port) = e["reply_port"].as_u64().and_then(|p| u16::try_from(p).ok()) { self.talk.ask(&s("question"), &choices, port); self.talk.attention_voice(); }
+            }
+            _ => {}
+        }
+    }
 
     /// Drive mode: a tool failed (plan: error = worried).
     pub fn claude_worried(&mut self, rig: &mut Rig) {

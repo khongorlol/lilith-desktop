@@ -269,6 +269,10 @@ fn bubble_action(a: &str) {
     else if let Some(u) = a.strip_prefix("open:").filter(|u| u.starts_with("https://")) { unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(u), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); } }
     else if let Some(p) = a.strip_prefix("file:") { show_file(p); }
     else if a == "music" { music("toggle"); }
+    else if let Some((port, choice)) = a.strip_prefix("answer:").and_then(|r| r.split_once(':')) {   // lilith_ask: your choice back to the waiting tool
+        use std::io::Write;
+        if let Ok(p) = port.parse::<u16>() { if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", p)) { let _ = c.write_all(choice.as_bytes()); } }
+    }
 }
 
 fn show_file(p: &str) {
@@ -444,6 +448,10 @@ fn rip_dir() -> std::path::PathBuf {
 
 pub fn run() -> std::result::Result<(), String> {
     std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
+    if let Some(p) = std::env::args().skip_while(|a| a != "--mcp").nth(1) {   // lilith-mcp for a Drive session: stdio, no window
+        crate::mcp::serve(p.parse().unwrap_or(lilith_core::receiver::DEFAULT_PORT));
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--unhook") {   // the uninstaller: take out Claude's hook only if it points at this install's lilith-hook.exe
         let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
         let hook = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("lilith-hook.exe"))).unwrap_or_default();
@@ -852,7 +860,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 if drive.is_none() {
                     let dir = cc_dir(&set);
                     let resume = set.get("ccSessions").and_then(|m| m.get(dir.to_string_lossy().as_ref())).and_then(|v| v.as_str()).map(str::to_owned);
-                    match crate::drive::Drive::start(&dir, resume, drive_tx.clone()) {
+                    match crate::drive::Drive::start(&dir, resume, lilith_core::receiver::port_from_env(), drive_tx.clone()) {
                         Ok(d) => { log(&format!("drive: claude started in {}", dir.display())); panel_add(hwnd, &format!("\n=== Claude in {} ===\n", dir.display())); session_ok.clear(); drive = Some(d); }
                         Err(e) => { log(&format!("drive: {e}")); pet.chat_error(&mut rig, &e); }
                     }
@@ -909,7 +917,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                     log(&format!("drive: permission asked for {tool_name}"));
                     panel_add(hwnd, &format!("\n[permission?] {tool_name}: {}\n", crate::drive::what(&input)));
                     // "Allow for this session" covers that tool until Claude restarts; Bash is always asked
-                    if tool_name != "Bash" && session_ok.contains(&tool_name) {
+                    if tool_name.starts_with("mcp__lilith__") || (tool_name != "Bash" && session_ok.contains(&tool_name)) {   // her own tools are always fine
                         if let Some(d) = drive.as_mut() { d.answer(&request_id, lilith_cc::Decision::Allow, &input); }
                         panel_add(hwnd, "[allowed for this session]\n");
                     } else { asks.push_back((request_id, tool_name, input)); }
@@ -953,6 +961,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         } }
         s.driving.store(drive.is_some(), SeqCst);
         while let Some(evt) = s.hooks.lock().unwrap().try_recv().ok() {
+            if evt["hook_event_name"] == "LilithMcp" { log(&format!("mcp {}", evt["tool"].as_str().unwrap_or(""))); if tuck_anim.is_none() { pet.on_mcp(&mut rig, &evt); } continue; }
             last_hook = Some(Instant::now());
             log(&format!("claude {} {}{}", evt["hook_event_name"].as_str().unwrap_or(""), evt["tool_name"].as_str().unwrap_or(""), if pet.tucked { " (tucked, ignored)" } else { "" }));
             note_file(&s.files, &evt);
