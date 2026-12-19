@@ -14,6 +14,7 @@ lilith-core.workspace = true
 chrono.workspace = true
 regex.workspace = true
 lilith-life = { path = "../lilith-life" }
+lilith-cc = { path = "../lilith-cc" }
 serde_json.workspace = true
 rusty_spine = { version = "0.8", default-features = false, features = ["draw_functions"] }
 png = "0.17"

@@ -388,6 +388,13 @@ impl Pet {
     }
     pub fn chat_error(&mut self, rig: &mut Rig, msg: &str) { Self::mouth(rig, false); self.talk.show(msg, 8000.0); }
 
+    /// Drive mode: a tool failed (plan: error = worried).
+    pub fn claude_worried(&mut self, rig: &mut Rig) {
+        if self.busy || self.dragging || self.tucked { return; }
+        let a = rig::MOOD_ANIM.iter().find(|(k, _)| *k == "sad").map(|(_, a)| a[std::ptr::eq(rig.outfit, &PAJAMAS) as usize]);
+        if let Some(a) = a { self.play(rig, a); }
+    }
+
     /// life.js walk: the rig's root motion moves the window (win.rs applies walk_step), 2.5-6.5 s.
     pub fn start_walk(&mut self, rig: &mut Rig, dir: i32) {
         self.busy = true;

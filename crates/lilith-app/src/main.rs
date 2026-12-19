@@ -14,6 +14,8 @@ mod chatbox;
 #[cfg(windows)]
 mod desk;
 #[cfg(windows)]
+mod drive;
+#[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
 mod menu;

@@ -47,7 +47,7 @@ extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize
 }
 
 /// Show (create on first use) centred on x, top at y, physical px; dpi scale for its size.
-pub fn open(x: i32, y: i32, dpi: f64, send: impl Fn(String) + 'static) {
+pub fn open(x: i32, y: i32, dpi: f64, initial: &str, send: impl Fn(String) + 'static) {
     SEND.with(|s| *s.borrow_mut() = Some(Box::new(send)));
     let (ww, hh) = ((300.0 * dpi) as i32, (34.0 * dpi) as i32);
     unsafe {
@@ -67,6 +67,10 @@ pub fn open(x: i32, y: i32, dpi: f64, send: impl Fn(String) + 'static) {
             BOX.set((f, e));
         }
         let (fh, eh) = (HWND(f as _), HWND(e as _));
+        if !initial.is_empty() {
+            let _ = SetWindowTextW(eh, &windows::core::HSTRING::from(initial));
+            SendMessageW(eh, 0x00B1 /* EM_SETSEL */, Some(WPARAM(usize::MAX)), Some(LPARAM(-1)));
+        }
         let _ = SetWindowPos(fh, Some(HWND_TOPMOST), x - ww / 2, y, ww, hh, SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(fh);
         let _ = SetFocus(Some(eh));

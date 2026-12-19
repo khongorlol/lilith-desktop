@@ -8,17 +8,20 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 pub struct DriveOpts {
-    pub mcp_config: PathBuf,
+    pub mcp_config: Option<PathBuf>,   // None until lilith-mcp exists
     pub system_prompt_file: PathBuf,
     pub resume: Option<String>,
 }
 
-/// Arguments after `claude` (flags confirmed in `claude --help`, 2.1.341 and 2.1.353).
+/// Arguments after `claude`. Checked against `claude --help` 2.1.341 on the user's PC: `--permission-mode` has no
+/// "default" there (acceptEdits, auto, bypassPermissions, manual, dontAsk, plan), so asking is "manual".
 pub fn drive_args(o: &DriveOpts) -> Vec<String> {
     let mut a: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-        "--permission-mode", "default", "--permission-prompts", "host"].map(String::from).into();
-    a.push("--mcp-config".into());
-    a.push(o.mcp_config.display().to_string());
+        "--permission-mode", "manual", "--permission-prompts", "host"].map(String::from).into();
+    if let Some(m) = &o.mcp_config {
+        a.push("--mcp-config".into());
+        a.push(m.display().to_string());
+    }
     a.push("--append-system-prompt-file".into());
     a.push(o.system_prompt_file.display().to_string());
     if let Some(id) = &o.resume {
@@ -117,9 +120,10 @@ mod tests {
 
     #[test]
     fn args() {
-        let a = drive_args(&DriveOpts { mcp_config: "C:/u/lilith-mcp.json".into(), system_prompt_file: "C:/u/lilith-cc.md".into(), resume: Some("abc".into()) });
+        let a = drive_args(&DriveOpts { mcp_config: Some("C:/u/lilith-mcp.json".into()), system_prompt_file: "C:/u/lilith-cc.md".into(), resume: Some("abc".into()) });
         assert_eq!(a[..2], ["-p", "--input-format"]);
         assert!(a.windows(2).any(|w| w == ["--permission-prompts", "host"]));
+        assert!(a.windows(2).any(|w| w == ["--permission-mode", "manual"]), "2.1.341 has no 'default' mode");
         assert_eq!(a[a.len() - 2..], ["--resume", "abc"]);
     }
 

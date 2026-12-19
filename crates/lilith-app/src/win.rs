@@ -19,6 +19,7 @@ const WM_APP_HOVER: u32 = WM_APP + 1;
 const WM_APP_FATAL: u32 = WM_APP + 2;
 const HOTKEY_TUCK: i32 = 1;
 const HOTKEY_TALK: i32 = 2;
+const HOTKEY_CLAUDE: i32 = 3;
 const TUCK_FADE: f64 = 0.25;   // s: fade out, move the window at TUCK_MOVE, fade back in
 const TUCK_MOVE: f64 = 0.42;
 
@@ -36,7 +37,9 @@ struct Shared {
     tucked: AtomicBool,
     pajamas: AtomicBool,
     reload: AtomicBool,
-    chat_in: Mutex<Vec<String>>,   // lines typed in the chat box
+    chat_in: Mutex<Vec<String>>,
+    driving: AtomicBool,     // a Drive-mode Claude process is running
+    stop_drive: AtomicBool,  // kill switch from the menu   // lines typed in the chat box
     hooks: Mutex<std::sync::mpsc::Receiver<serde_json::Value>>,   // Claude Code hook events from the receiver thread   // size / screen / quality changed: the render thread starts over at the new window size
     work_area: Mutex<RECT>,
     error: Mutex<Option<String>>,
@@ -143,11 +146,12 @@ fn menu_at(hwnd: HWND) {
     let (mons, ds) = displays();
     let primary = mons.iter().position(|m| m.primary).unwrap_or(0).to_string();
     let screens: Vec<String> = ds.iter().enumerate().map(|(i, d)| lilith_core::settings::display_label(d, i, &primary)).collect();
-    match crate::menu::show(hwnd, s.tucked.load(SeqCst), s.pajamas.load(SeqCst), &screens) {
+    match crate::menu::show(hwnd, s.tucked.load(SeqCst), s.pajamas.load(SeqCst), s.driving.load(SeqCst), &screens) {
         Pick::None => {}
         Pick::Quit => unsafe { let _ = DestroyWindow(hwnd); },
         Pick::Tuck => s.input.lock().unwrap().push(pet::Input::Sys("tuck")),
-        Pick::Talk => open_chat(hwnd),
+        Pick::Talk => open_chat(hwnd, ""),
+        Pick::StopClaude => s.stop_drive.store(true, SeqCst),
         Pick::Outfit(o) => s.input.lock().unwrap().push(pet::Input::Outfit(o)),
         p @ (Pick::Relayout | Pick::Reload) => {
             let force = matches!(p, Pick::Reload);
@@ -167,12 +171,12 @@ fn menu_at(hwnd: HWND) {
 }
 
 /// Ctrl+Alt+L / menu Talk: she comes out if tucked, says "Lilith~?", and the box opens under her head.
-fn open_chat(hwnd: HWND) {
+fn open_chat(hwnd: HWND, initial: &str) {
     s_input("chat-open");
     let mut r = RECT::default();
     unsafe { let _ = GetWindowRect(hwnd, &mut r); }
     let dpi = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
-    crate::chatbox::open((r.left + r.right) / 2, r.top + (r.bottom - r.top) * 2 / 5, dpi, |text| shared().chat_in.lock().unwrap().push(text));
+    crate::chatbox::open((r.left + r.right) / 2, r.top + (r.bottom - r.top) * 2 / 5, dpi, initial, |text| shared().chat_in.lock().unwrap().push(text));
 }
 fn s_input(ev: &'static str) { shared().input.lock().unwrap().push(pet::Input::Sys(ev)); }
 
@@ -208,7 +212,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP { menu_at(hwnd); }
             LRESULT(0)
         }
-        WM_HOTKEY if wp.0 as i32 == HOTKEY_TALK => { open_chat(hwnd); LRESULT(0) }
+        WM_HOTKEY if wp.0 as i32 == HOTKEY_TALK => { open_chat(hwnd, ""); LRESULT(0) }
+        WM_HOTKEY if wp.0 as i32 == HOTKEY_CLAUDE => { open_chat(hwnd, "/cc "); LRESULT(0) }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_TUCK => { s.input.lock().unwrap().push(pet::Input::Sys("tuck")); LRESULT(0) }
         WM_APP_HOVER => { if !PRESSED.get() { set_click_through(hwnd, wp.0 == 0); } LRESULT(0) }
         WM_APP_FATAL => { unsafe { let _ = DestroyWindow(hwnd); } LRESULT(0) }
@@ -297,7 +302,7 @@ pub fn run() -> std::result::Result<(), String> {
     let (hook_tx, hook_rx) = std::sync::mpsc::channel();
     let port = lilith_core::receiver::port_from_env();
     match lilith_core::receiver::start(port, hook_tx) { Ok(a) => log(&format!("hooks on {a}")), Err(e) => log(&format!("hook port {port} busy: {e}")) }
-    let s = Arc::new(Shared { hooks: Mutex::new(hook_rx), chat_in: Mutex::new(Vec::new()), hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
+    let s = Arc::new(Shared { hooks: Mutex::new(hook_rx), chat_in: Mutex::new(Vec::new()), driving: AtomicBool::new(false), stop_drive: AtomicBool::new(false), hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
         input: Mutex::new(Vec::new()), quit: AtomicBool::new(false), hover: AtomicBool::new(false), tucked: AtomicBool::new(false), pajamas: AtomicBool::new(false), reload: AtomicBool::new(false),
         work_area: Mutex::new(work), error: Mutex::new(None) });
     let _ = SHARED.set(s.clone());
@@ -319,6 +324,7 @@ pub fn run() -> std::result::Result<(), String> {
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
         if RegisterHotKey(Some(hwnd), HOTKEY_TUCK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C' as u32).is_err() { log("Ctrl+Alt+C is taken by another app"); }
+        if RegisterHotKey(Some(hwnd), HOTKEY_CLAUDE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'K' as u32).is_err() { log("Ctrl+Alt+K is taken by another app"); }
         if RegisterHotKey(Some(hwnd), HOTKEY_TALK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'L' as u32).is_err() { log("Ctrl+Alt+L is taken by another app"); }
     }
 
@@ -426,6 +432,11 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let (chat_tx, chat_rx) = std::sync::mpsc::channel::<(u64, crate::chat::ChatEv)>();
     let model = Arc::new(Mutex::new(None::<String>));
     let mut last_hook: Option<Instant> = None;
+    // Drive mode
+    let mut drive: Option<crate::drive::Drive> = None;
+    let (drive_tx, drive_rx) = std::sync::mpsc::channel::<crate::drive::DriveEv>();
+    let (ask_tx, ask_rx) = std::sync::mpsc::channel::<(String, lilith_cc::Decision, serde_json::Value)>();
+    let mut drive_streaming = false;
     let apply = |pet: &mut pet::Pet, set: &lilith_core::settings::Settings| {
         use crate::menu::{flag, str_of};
         pet.day_cycle = flag(set, "dayCycle");
@@ -521,8 +532,23 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             }
         }
         let typed: Vec<String> = std::mem::take(&mut *s.chat_in.lock().unwrap());
+        if s.stop_drive.swap(false, SeqCst) { if let Some(mut d) = drive.take() { d.kill(); log("drive: stopped from the menu"); pet.chat_error(&mut rig, "Claude stopped."); } }
         for text in typed {
             pet.chat_sent(&mut rig);
+            // Drive mode: explicit only ("/cc ..." or "/claude ..."); everything else is her own chat
+            if let Some(cc) = text.strip_prefix("/cc ").or_else(|| text.strip_prefix("/claude ")).map(str::trim).filter(|t| !t.is_empty()) {
+                if drive.is_none() {
+                    let dir = set.get("ccDir").and_then(|v| v.as_str()).map(std::path::PathBuf::from).filter(|p| p.is_dir())
+                        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()));
+                    let resume = set.get("ccSessions").and_then(|m| m.get(dir.to_string_lossy().as_ref())).and_then(|v| v.as_str()).map(str::to_owned);
+                    match crate::drive::Drive::start(&dir, resume, drive_tx.clone()) {
+                        Ok(d) => { log(&format!("drive: claude started in {}", dir.display())); drive = Some(d); }
+                        Err(e) => { log(&format!("drive: {e}")); pet.chat_error(&mut rig, &e); }
+                    }
+                }
+                if let Some(d) = drive.as_mut() { if let Err(e) = d.send(cc) { log(&format!("drive send: {e}")); } }
+                continue;
+            }
             // shortcut: "Claude is open" = a hook event in the last 30 min (1.0.3 asks PowerShell for the Claude processes)
             let open = last_hook.is_some_and(|t| t.elapsed().as_secs() < 1800);
             if chat_mode != Some(open) { history.clear(); chat_mode = Some(open); }
@@ -548,6 +574,42 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 crate::chat::ChatEv::Error(m) => pet.chat_error(&mut rig, &m),
             }
         }
+        while let Ok(ev) = drive_rx.try_recv() {
+            use lilith_cc::Event as E;
+            match ev {
+                crate::drive::DriveEv::Cc(E::SystemInit { session_id, model, .. }) => {
+                    log(&format!("drive: session {session_id} {}", model.unwrap_or_default()));
+                    if let Some(d) = &drive { crate::menu::remember_session(&d.dir.to_string_lossy(), &session_id); }
+                }
+                crate::drive::DriveEv::Cc(E::AssistantDelta { text }) => { if !drive_streaming { drive_streaming = true; pet.chat_start(&mut rig); } pet.chat_token(&text); }
+                crate::drive::DriveEv::Cc(E::ToolUse { name, input, .. }) => {
+                    if drive_streaming { drive_streaming = false; pet.chat_end(&mut rig); }
+                    last_hook = Some(Instant::now());
+                    pet.on_claude(&mut rig, &serde_json::json!({ "hook_event_name": "PreToolUse", "tool_name": name, "tool_input": input }));
+                }
+                crate::drive::DriveEv::Cc(E::ToolResult { is_error: true, .. }) => pet.claude_worried(&mut rig),
+                crate::drive::DriveEv::Cc(E::PermissionRequest { request_id, tool_name, input }) => {
+                    log(&format!("drive: permission asked for {tool_name}"));
+                    let (tx, text) = (ask_tx.clone(), crate::drive::ask_text(&tool_name, &input));
+                    std::thread::spawn(move || {
+                        let yes = unsafe { MessageBoxW(None, &windows::core::HSTRING::from(text), w!("Lilith - Claude"), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) } == IDYES;
+                        let _ = tx.send((request_id, if yes { lilith_cc::Decision::Allow } else { lilith_cc::Decision::Deny }, input));
+                    });
+                }
+                crate::drive::DriveEv::Cc(E::Result { is_error, cost_usd, duration_ms, .. }) => {
+                    log(&format!("drive: result error={is_error} cost_usd={} ms={}", cost_usd.map_or("?".into(), |c| format!("{c:.4}")), duration_ms.unwrap_or(0)));
+                    if drive_streaming { drive_streaming = false; pet.chat_end(&mut rig); }
+                    else { pet.on_claude(&mut rig, &serde_json::json!({ "hook_event_name": "Stop" })); }
+                }
+                crate::drive::DriveEv::Cc(_) => {}
+                crate::drive::DriveEv::Exited(_) => { log("drive: claude exited"); drive = None; drive_streaming = false; }
+            }
+        }
+        while let Ok((id, d, input)) = ask_rx.try_recv() {
+            log(&format!("drive: permission {}", if d == lilith_cc::Decision::Allow { "allowed" } else { "denied" }));
+            if let Some(dr) = drive.as_mut() { dr.answer(&id, d, &input); }
+        }
+        s.driving.store(drive.is_some(), SeqCst);
         while let Some(evt) = s.hooks.lock().unwrap().try_recv().ok() {
             last_hook = Some(Instant::now());
             log(&format!("claude {} {}{}", evt["hook_event_name"].as_str().unwrap_or(""), evt["tool_name"].as_str().unwrap_or(""), if pet.tucked { " (tucked, ignored)" } else { "" }));

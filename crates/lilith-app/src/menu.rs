@@ -48,6 +48,13 @@ fn set(k: &str, v: Value) {
     GEN.fetch_add(1, SeqCst);
 }
 
+/// Drive mode: the session id per workspace folder, so "/cc" continues it next time (--resume).
+pub fn remember_session(dir: &str, id: &str) {
+    let mut m = get().get("ccSessions").and_then(Value::as_object).cloned().unwrap_or_default();
+    m.insert(dir.to_owned(), id.into());
+    set("ccSessions", Value::Object(m));
+}
+
 // ids: fixed ones, then ranges for radio groups
 const ID_QUIT: usize = 1;
 const ID_TUCK: usize = 2;
@@ -56,6 +63,7 @@ const ID_PAJAMAS: usize = 4;
 const ID_RESET: usize = 5;
 const ID_FILE: usize = 6;
 const ID_TALK: usize = 7;
+const ID_STOP_CC: usize = 8;
 const ID_FLAG: usize = 100;      // + index into FLAGS
 const ID_SIZE: usize = 200;      // + index into SIZES
 const ID_SCREEN: usize = 300;    // 300 primary, 301 largest, 310 + monitor index
@@ -70,7 +78,7 @@ const VOICES: [&str; 3] = ["jp", "cn", "off"];
 const CHATTERS: [&str; 3] = ["chatty", "normal", "quiet"];
 
 /// What a menu pick asks of the app.
-pub enum Pick { None, Quit, Tuck, Talk, Outfit(&'static str), Relayout, Reload }
+pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload }
 
 unsafe fn item(m: HMENU, id: usize, text: &str, checked: bool, radio: bool) {
     let _ = AppendMenuW(m, MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED }, id, &HSTRING::from(text));
@@ -81,7 +89,7 @@ unsafe fn item(m: HMENU, id: usize, text: &str, checked: bool, radio: bool) {
 }
 
 /// monitors: display labels in order.
-pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, screens: &[String]) -> Pick {
+pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, driving: bool, screens: &[String]) -> Pick {
     let s = get();
     let lang = str_of(&s, "lang");
     let tr = |k: &str| t(&lang, k, &[]);
@@ -89,6 +97,7 @@ pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, screens: &[String]) -> Pick
         let menu = CreatePopupMenu().unwrap();
         item(menu, ID_TUCK, &tr(if tucked { "m.wake" } else { "m.tuck" }), false, false);
         item(menu, ID_TALK, &tr("m.talk"), false, false);
+        if driving { item(menu, ID_STOP_CC, "Stop Claude (Drive)", false, false); }
         item(menu, ID_CASUAL, &tr("m.casual"), !pajamas, true);
         item(menu, ID_PAJAMAS, &tr("m.pajamas"), pajamas, true);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -151,6 +160,7 @@ fn pick(cmd: usize, s: &Settings) -> Pick {
         ID_QUIT => Pick::Quit,
         ID_TUCK => Pick::Tuck,
         ID_TALK => Pick::Talk,
+        ID_STOP_CC => Pick::StopClaude,
         ID_CASUAL => Pick::Outfit("casual"),
         ID_PAJAMAS => Pick::Outfit("pajamas"),
         ID_RESET => { set("pos", Value::Null); Pick::Relayout }
