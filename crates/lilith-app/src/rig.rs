@@ -189,6 +189,7 @@ pub struct Rig {
     /// Tucked lean toward the visible side, degrees (eased toward lean_to).
     lean: f32,
     pub lean_to: f32,
+    tuck_right: bool,
 }
 
 pub const PEEK_IDLE: &str = "stand_casual_peek_idle";
@@ -242,7 +243,7 @@ impl Rig {
         let (own_eyes, arm_slots, lend, with_audio) = unsafe { rig_tables(data.c_ptr()) };
         let probe = unsafe { spSkeleton_create(data.c_ptr()) };
         let mut rig = Rig { ctl, pages, paths, k, _atlas: atlas, data, outfit: &CASUAL, bedding: false, worn: None, lend, own_eyes, arm_slots,
-            arm_start: HashMap::new(), probe, starts, sounds, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0 };
+            arm_start: HashMap::new(), probe, starts, sounds, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0, tuck_right: false };
         rig.apply_outfit(&CASUAL);
         rig.idle();
         rig.load_pages(&rig.pages_for(&CASUAL))?;
@@ -403,6 +404,23 @@ impl Rig {
             }
         }
         self.ctl.animation_state.apply(&mut self.ctl.skeleton);
+        // pet.js frameUpdate: the rig only walks facing left (mirrored for right), and walk root motion goes to the
+        // window, not the drawing
+        let mut walking = false;
+        if let Some(t) = self.ctl.animation_state.get_current(T_BODY) {
+            let mut e = t.c_ptr();
+            while !e.is_null() {
+                let a = unsafe { (*e).animation };
+                if !a.is_null() && unsafe { CStr::from_ptr((*a).name) }.to_bytes().windows(5).any(|w| w == b"_walk") { walking = true; }
+                e = unsafe { (*e).mixingFrom };
+            }
+        }
+        let right_walk = self.current(T_BODY).is_some_and(|(_, n)| n.starts_with("right_casual_walk"));
+        let sk = self.ctl.skeleton.c_ptr();
+        unsafe {
+            (*sk).scaleX = if self.tuck_right || right_walk { -1.0 } else { 1.0 };
+            if walking { let r = (*sk).root; (*r).x = (*(*r).data).x; }
+        }
         // root isn't keyed by any peek/idle animation: the lean is ours
         self.lean += (self.lean_to - self.lean) * (dt * 5.0).min(1.0);
         if self.lean.abs() > 0.05 || self.lean_to != 0.0 {
@@ -431,7 +449,8 @@ impl Rig {
         self.ctl.animation_state.clear_tracks();
         self.ctl.skeleton.set_to_setup_pose();
         let sk = self.ctl.skeleton.c_ptr();
-        unsafe { (*sk).scaleX = if on && right { -1.0 } else { 1.0 }; }
+        self.tuck_right = on && right;
+        unsafe { (*sk).scaleX = if self.tuck_right { -1.0 } else { 1.0 }; }
         if on && self.has(PEEK_IDLE) {
             unsafe { spAnimationStateData_setMixByName((*self.ctl.animation_state.c_ptr()).data, c"stand_casual_peek_idle".as_ptr(), c"stand_casual_peek_idle".as_ptr(), LOOP_MIX); }
             self.smooth = Some(PEEK_IDLE.into());

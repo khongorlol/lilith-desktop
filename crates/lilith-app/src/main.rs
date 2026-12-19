@@ -13,6 +13,8 @@ mod desk;
 #[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
+mod menu;
+#[cfg(windows)]
 mod win;
 
 fn main() {

@@ -17,10 +17,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_APP_HOVER: u32 = WM_APP + 1;
 const WM_APP_FATAL: u32 = WM_APP + 2;
-const ID_QUIT: usize = 1;
-const ID_CASUAL: usize = 2;
-const ID_PAJAMAS: usize = 3;
-const ID_TUCK: usize = 4;
 const HOTKEY_TUCK: i32 = 1;
 const TUCK_FADE: f64 = 0.25;   // s: fade out, move the window at TUCK_MOVE, fade back in
 const TUCK_MOVE: f64 = 0.42;
@@ -37,6 +33,8 @@ struct Shared {
     quit: AtomicBool,
     hover: AtomicBool,
     tucked: AtomicBool,
+    pajamas: AtomicBool,
+    reload: AtomicBool,   // size / screen / quality changed: the render thread starts over at the new window size
     work_area: Mutex<RECT>,
     error: Mutex<Option<String>>,
 }
@@ -132,6 +130,38 @@ fn initial_bounds(settings: &lilith_core::settings::Settings) -> (RECT, RECT, f6
     (r, m.work, m.scale)
 }
 
+fn quality_of(s: &lilith_core::settings::Settings) -> i32 {
+    match crate::menu::str_of(s, "quality").as_str() { "high" => 1, "low" => -1, _ => 0 }
+}
+
+fn menu_at(hwnd: HWND) {
+    use crate::menu::Pick;
+    let s = shared();
+    let (mons, ds) = displays();
+    let primary = mons.iter().position(|m| m.primary).unwrap_or(0).to_string();
+    let screens: Vec<String> = ds.iter().enumerate().map(|(i, d)| lilith_core::settings::display_label(d, i, &primary)).collect();
+    match crate::menu::show(hwnd, s.tucked.load(SeqCst), s.pajamas.load(SeqCst), &screens) {
+        Pick::None => {}
+        Pick::Quit => unsafe { let _ = DestroyWindow(hwnd); },
+        Pick::Tuck => s.input.lock().unwrap().push(pet::Input::Sys("tuck")),
+        Pick::Outfit(o) => s.input.lock().unwrap().push(pet::Input::Outfit(o)),
+        p @ (Pick::Relayout | Pick::Reload) => {
+            let force = matches!(p, Pick::Reload);
+            // main.js place(): new bounds from the settings; a new size reloads (textures are sized for the window)
+            let set = crate::menu::get();
+            QUALITY.store(quality_of(&set), SeqCst);
+            let (b, work, _) = initial_bounds(&set);
+            let mut r = RECT::default();
+            unsafe { let _ = GetWindowRect(hwnd, &mut r); }
+            *s.work_area.lock().unwrap() = work;
+            unsafe { let _ = SetWindowPos(hwnd, None, b.left, b.top, b.right - b.left, b.bottom - b.top, SWP_NOZORDER | SWP_NOACTIVATE); }
+            s.win_x.store(b.left, SeqCst);
+            s.win_y.store(b.top, SeqCst);
+            if (r.right - r.left, r.bottom - r.top) != (b.right - b.left, b.bottom - b.top) || force { s.reload.store(true, SeqCst); }
+        }
+    }
+}
+
 fn set_click_through(hwnd: HWND, through: bool) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -158,27 +188,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             LRESULT(0)
         }
-        WM_RBUTTONUP => {
-            unsafe {
-                let menu = CreatePopupMenu().unwrap();
-                let _ = AppendMenuW(menu, MF_STRING, ID_TUCK, if s.tucked.load(SeqCst) { w!("Wake up\tCtrl+Alt+C") } else { w!("Tuck away\tCtrl+Alt+C") });
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-                let _ = AppendMenuW(menu, MF_STRING, ID_CASUAL, w!("Outfit: casual"));
-                let _ = AppendMenuW(menu, MF_STRING, ID_PAJAMAS, w!("Outfit: pajamas"));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-                let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit Lilith (Rust)"));
-                let (x, y) = cursor();
-                let _ = SetForegroundWindow(hwnd);
-                let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, hwnd, None);
-                let _ = DestroyMenu(menu);
-                match cmd.0 as usize {
-                    ID_QUIT => { let _ = DestroyWindow(hwnd); }
-                    ID_CASUAL => s.input.lock().unwrap().push(pet::Input::Outfit("casual")),
-                    ID_PAJAMAS => s.input.lock().unwrap().push(pet::Input::Outfit("pajamas")),
-                    ID_TUCK => s.input.lock().unwrap().push(pet::Input::Sys("tuck")),
-                    _ => {}
-                }
-            }
+        WM_RBUTTONUP | WM_CONTEXTMENU => { menu_at(hwnd); LRESULT(0) }
+        crate::menu::WM_APP_TRAY => {
+            let ev = (lp.0 & 0xffff) as u32;
+            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP { menu_at(hwnd); }
             LRESULT(0)
         }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_TUCK => { s.input.lock().unwrap().push(pet::Input::Sys("tuck")); LRESULT(0) }
@@ -209,7 +222,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if let Some(ev) = ev { s.input.lock().unwrap().push(pet::Input::Sys(ev)); }
             LRESULT(1)
         }
-        WM_DESTROY => { s.quit.store(true, SeqCst); unsafe { PostQuitMessage(0) }; LRESULT(0) }
+        WM_DESTROY => { crate::menu::remove_tray(hwnd); s.quit.store(true, SeqCst); unsafe { PostQuitMessage(0) }; LRESULT(0) }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
@@ -253,9 +266,9 @@ pub fn run() -> std::result::Result<(), String> {
 
     // Spike: defaults, never reads or writes 1.0.x settings. --display <index> / --quality low|auto|high / --x <px> for side-by-side runs.
     let arg = |name: &str| std::env::args().skip_while(|a| a != name).nth(1);
-    let mut settings = lilith_core::settings::defaults();
-    if let Some(d) = arg("--display") { settings.insert("display".into(), d.into()); }
-    let quality = match arg("--quality").as_deref() { Some("high") => 1, Some("low") => -1, _ => 0 };
+    let mut settings = crate::menu::load();
+    if let Some(d) = arg("--display") { settings.insert("display".into(), d.into()); }   // this run only, not saved
+    let quality = match arg("--quality").as_deref() { Some("high") => 1, Some("low") => -1, Some(_) => 0, None => quality_of(&settings) };
     QUALITY.store(quality, SeqCst);
     for (i, m) in monitors().iter().enumerate() { log(&format!("monitor {i}: {:?} scale {} primary {}", (m.rect.left, m.rect.top, m.rect.right, m.rect.bottom), m.scale, m.primary)); }
     let (mut bounds, work, scale) = initial_bounds(&settings);
@@ -266,7 +279,7 @@ pub fn run() -> std::result::Result<(), String> {
     }
     let (w, h) = ((bounds.right - bounds.left) as u32, (bounds.bottom - bounds.top) as u32);
     let s = Arc::new(Shared { hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
-        input: Mutex::new(Vec::new()), quit: AtomicBool::new(false), hover: AtomicBool::new(false), tucked: AtomicBool::new(false),
+        input: Mutex::new(Vec::new()), quit: AtomicBool::new(false), hover: AtomicBool::new(false), tucked: AtomicBool::new(false), pajamas: AtomicBool::new(false), reload: AtomicBool::new(false),
         work_area: Mutex::new(work), error: Mutex::new(None) });
     let _ = SHARED.set(s.clone());
 
@@ -282,6 +295,7 @@ pub fn run() -> std::result::Result<(), String> {
     s.hwnd.store(hwnd.0 as usize as u32, SeqCst);
     unsafe { let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd, windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION); }
     log(&format!("start {}x{} at {},{} scale {scale}", w, h, bounds.left, bounds.top));
+    crate::menu::add_tray(hwnd);
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
         if RegisterHotKey(Some(hwnd), HOTKEY_TUCK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C' as u32).is_err() { log("Ctrl+Alt+C is taken by another app"); }
@@ -293,7 +307,7 @@ pub fn run() -> std::result::Result<(), String> {
         let mut fails = 0;
         let err = loop {
             let t = Instant::now();
-            let Err(e) = render_loop(&rs, w, h) else { break None };
+            let e = match render_loop(&rs) { Ok(true) => { fails = 0; continue; } Ok(false) => break None, Err(e) => e };
             log(&format!("render: {e}"));
             if t.elapsed().as_secs() > 60 { fails = 0; }   // ran fine for a while (GPU reset, driver update): a fresh start
             fails += 1;
@@ -337,9 +351,14 @@ fn upload(gfx: &mut Gfx, rig: &mut rig::Rig) -> std::result::Result<usize, Strin
     Ok(n)
 }
 
-fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
-    let (mut w, normal_w) = (w, w);
+/// Ok(true): start over at the window's new size (menu: size / screen / quality).
+fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let hwnd = HWND(s.hwnd.load(SeqCst) as usize as _);
+    s.reload.store(false, SeqCst);
+    let mut r = RECT::default();
+    unsafe { let _ = GetWindowRect(hwnd, &mut r); }
+    let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+    let (mut w, normal_w) = (w, w);
     let t0 = Instant::now();
     let scale_tex = rig::texture_scale(h as f64, QUALITY.load(SeqCst));
     let mut rig = rig::Rig::load(&rip_dir(), scale_tex)?;
@@ -365,9 +384,22 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
     let mut worst = 0f64;
     let seed = t0.elapsed().as_nanos() as u64 ^ std::process::id() as u64;
     let data_dir = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("LilithRust"));
-    let talk = crate::talk::Talk::load(&rip_dir(), data_dir.as_deref(), "en", seed);
-    log(&format!("dialogue: {} lines", talk.lines.by_id.len()));
+    let mut set = crate::menu::get();
+    let mut lang = crate::menu::str_of(&set, "lang");
+    let talk = crate::talk::Talk::load(&rip_dir(), data_dir.as_deref(), &lang, seed);
+    log(&format!("dialogue: {} lines ({lang})", talk.lines.by_id.len()));
     let mut pet = pet::Pet::new(seed, talk);
+    let mut gen = crate::menu::GEN.load(SeqCst);
+    let apply = |pet: &mut pet::Pet, set: &lilith_core::settings::Settings| {
+        use crate::menu::{flag, str_of};
+        pet.day_cycle = flag(set, "dayCycle");
+        pet.clock_clothes = flag(set, "clockClothes");
+        pet.talk.voice = lilith_core::settings::effective_voice(set).to_owned();
+        pet.talk.chatter = str_of(set, "chatter");
+        let top = if flag(set, "alwaysOnTop") { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        unsafe { let _ = SetWindowPos(hwnd, Some(top), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+    };
+    apply(&mut pet, &set);
     pet.check_clock(&mut rig, local_hour());   // at start: just wear the clock's clothes
     pet.check_period(&mut rig, local_hour());
     let o = rig.outfit;
@@ -384,6 +416,22 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
     let (mut auto_tucked, mut full_dismissed, mut fg_full) = (false, false, false);
     let mut alpha = 1f32;
     while !s.quit.load(SeqCst) {
+        if s.reload.load(SeqCst) { return Ok(true); }
+        let g = crate::menu::GEN.load(SeqCst);
+        if g != gen {
+            gen = g;
+            set = crate::menu::get();
+            let l = crate::menu::str_of(&set, "lang");
+            if l != lang {   // her lines in the new language (the game's own text for that language)
+                lang = l;
+                pet.talk = crate::talk::Talk::load(&rip_dir(), data_dir.as_deref(), &lang, seed ^ g as u64);
+                log(&format!("dialogue: {} lines ({lang})", pet.talk.lines.by_id.len()));
+            }
+            apply(&mut pet, &set);
+            if !crate::menu::flag(&set, "hideFullscreen") && auto_tucked { auto_tucked = false; want_tuck = Some((false, true)); }
+            if !crate::menu::flag(&set, "appAware") { fg_kind = None; if fg_private { fg_private = false; pet.on_private(&mut rig, false); } }
+        }
+        s.pajamas.store(rig.outfit.name == "pajamas", SeqCst);
         let now = Instant::now();
         let dt = (now - last).as_secs_f64();
         last = now;
@@ -439,6 +487,23 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
             s.grab_y.store(grab.1, SeqCst);
             s.dragging.store(true, SeqCst);
         }
+        // walk: root motion moves the window; she stops at the screen edge (main.js walk-step)
+        let step = std::mem::take(&mut pet.walk_step);
+        if step != 0 {
+            if perch.is_some() || fall.is_some() || s.dragging.load(SeqCst) || tuck_anim.is_some() { pet.stop_walk(&mut rig); }
+            else {
+                let (x, y) = (s.win_x.load(SeqCst), s.win_y.load(SeqCst));
+                let wa = work_area_at(hwnd);
+                let nx = (x + step).clamp(wa.left, (wa.right - w as i32).max(wa.left));
+                if nx != x {
+                    unsafe { let _ = SetWindowPos(hwnd, None, nx, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); }
+                    s.win_x.store(nx, SeqCst);
+                    prev_pos.0 = nx;   // her own steps, not a shove: no hair swing
+                }
+                if nx == wa.left || nx == wa.right - w as i32 { pet.stop_walk(&mut rig); }
+            }
+        }
+        pet.perched = perch.is_some();
         if let Some((f, x, id)) = fall.as_mut() {
             let landed = f.step(dt);
             let y = f.y.round() as i32;
@@ -522,15 +587,16 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
                 let (exe, title) = fg.as_ref().map_or(("", ""), |f| (f.exe.as_str(), f.title.as_str()));
                 let snipping = ["SnippingTool", "ScreenClippingHost", "ScreenSketch", "ScreenCaptureHost"].iter().any(|n| n.eq_ignore_ascii_case(exe));
                 if !snipping {
-                    let private = lilith_core::apps::is_private(exe, title);
+                    let aware = crate::menu::flag(&set, "appAware");
+                    let private = aware && lilith_core::apps::is_private(exe, title);
                     if private != fg_private { fg_private = private; pet.on_private(&mut rig, private); }
-                    let kind = lilith_core::apps::app_kind(exe, title);
+                    let kind = if aware { lilith_core::apps::app_kind(exe, title) } else { None };
                     if kind != fg_kind { fg_kind = kind; fg_since = Instant::now(); fg_told = false; }
                     // fullscreen (a game, a film, F11): she hides at the edge by herself and comes back when it ends
                     if let Some(f) = &fg {
                         if f.full != fg_full {
                             fg_full = f.full;
-                            if f.full { if !pet.tucked && !full_dismissed { want_tuck = Some((true, true)); } }
+                            if f.full { if !pet.tucked && !full_dismissed && crate::menu::flag(&set, "hideFullscreen") { want_tuck = Some((true, true)); } }
                             else { full_dismissed = false; if auto_tucked { auto_tucked = false; want_tuck = Some((false, true)); } }
                         }
                     }
@@ -600,5 +666,5 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
             stat_t = Instant::now();
         }
     }
-    Ok(())
+    Ok(false)
 }

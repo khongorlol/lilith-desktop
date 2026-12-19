@@ -1,0 +1,183 @@
+//! Settings (its own file, never 1.0.x's), the tray icon and the menu shared by the tray and a right-click on her
+//! (main.js buildMenu). shortcut: Ollama, Open, Files, Talk, Listen, Demo, About, Claude hook and Copy log come with
+//! Phases 5/6.
+use lilith_core::settings::{self as cfg, Settings};
+use lilith_life::i18n::t;
+use serde_json::Value;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::Mutex;
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
+/// Bumped on every change; the render thread re-reads what it uses when it moves.
+pub static GEN: AtomicU32 = AtomicU32::new(0);
+
+pub const WM_APP_TRAY: u32 = WM_APP + 3;
+
+pub fn dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LilithRust")
+}
+fn file() -> std::path::PathBuf { dir().join("settings.json") }
+
+/// Load (first run: language from the Windows locale, like main.js app.getLocale()).
+pub fn load() -> Settings {
+    let mut s = cfg::load(&file());
+    if s.get("lang").is_none_or(Value::is_null) {
+        let mut b = [0u16; 85];
+        let n = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut b) } as usize;
+        let loc = String::from_utf16_lossy(&b[..n.saturating_sub(1)]);
+        s.insert("lang".into(), cfg::lang_from_locale(&loc).into());
+        let _ = cfg::save(&file(), &s);
+    }
+    *SETTINGS.lock().unwrap() = Some(s.clone());
+    s
+}
+
+pub fn get() -> Settings { SETTINGS.lock().unwrap().clone().unwrap_or_else(cfg::defaults) }
+pub fn str_of(s: &Settings, k: &str) -> String { s.get(k).and_then(Value::as_str).unwrap_or("").to_owned() }
+pub fn flag(s: &Settings, k: &str) -> bool { s.get(k).and_then(Value::as_bool).unwrap_or(false) }
+
+fn set(k: &str, v: Value) {
+    let mut g = SETTINGS.lock().unwrap();
+    let s = g.get_or_insert_with(cfg::defaults);
+    s.insert(k.into(), v);
+    if let Err(e) = cfg::save(&file(), s) { crate::log_line(&format!("settings not saved: {e}")); }
+    GEN.fetch_add(1, SeqCst);
+}
+
+// ids: fixed ones, then ranges for radio groups
+const ID_QUIT: usize = 1;
+const ID_TUCK: usize = 2;
+const ID_CASUAL: usize = 3;
+const ID_PAJAMAS: usize = 4;
+const ID_RESET: usize = 5;
+const ID_FILE: usize = 6;
+const ID_FLAG: usize = 100;      // + index into FLAGS
+const ID_SIZE: usize = 200;      // + index into SIZES
+const ID_SCREEN: usize = 300;    // 300 primary, 301 largest, 310 + monitor index
+const ID_QUALITY: usize = 400;
+const ID_VOICE: usize = 500;
+const ID_CHATTER: usize = 600;
+const ID_LANG: usize = 700;
+
+const FLAGS: [(&str, &str); 5] = [("dayCycle", "m.day"), ("clockClothes", "m.clockClothes"), ("appAware", "m.appAware"), ("hideFullscreen", "m.hideFull"), ("alwaysOnTop", "m.top")];
+const QUALITIES: [&str; 3] = ["auto", "high", "low"];
+const VOICES: [&str; 3] = ["jp", "cn", "off"];
+const CHATTERS: [&str; 3] = ["chatty", "normal", "quiet"];
+
+/// What a menu pick asks of the app.
+pub enum Pick { None, Quit, Tuck, Outfit(&'static str), Relayout, Reload }
+
+unsafe fn item(m: HMENU, id: usize, text: &str, checked: bool, radio: bool) {
+    let _ = AppendMenuW(m, MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED }, id, &HSTRING::from(text));
+    if checked && radio {
+        let mut mi = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE, fType: MFT_RADIOCHECK, ..Default::default() };
+        let _ = SetMenuItemInfoW(m, id as u32, false, &mut mi);
+    }
+}
+
+/// monitors: display labels in order.
+pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, screens: &[String]) -> Pick {
+    let s = get();
+    let lang = str_of(&s, "lang");
+    let tr = |k: &str| t(&lang, k, &[]);
+    unsafe {
+        let menu = CreatePopupMenu().unwrap();
+        item(menu, ID_TUCK, &tr(if tucked { "m.wake" } else { "m.tuck" }), false, false);
+        item(menu, ID_CASUAL, &tr("m.casual"), !pajamas, true);
+        item(menu, ID_PAJAMAS, &tr("m.pajamas"), pajamas, true);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let set_m = CreatePopupMenu().unwrap();
+
+        let screen = CreatePopupMenu().unwrap();
+        let disp = cfg::display_choice(&s);
+        item(screen, ID_SCREEN, &tr("m.primary"), disp == "primary", true);
+        item(screen, ID_SCREEN + 1, &tr("m.largest"), disp == "largest", true);
+        let _ = AppendMenuW(screen, MF_SEPARATOR, 0, None);
+        for (i, l) in screens.iter().enumerate() { item(screen, ID_SCREEN + 10 + i, l, disp == i.to_string(), true); }
+        let _ = AppendMenuW(set_m, MF_POPUP, screen.0 as usize, &HSTRING::from(tr("m.screen")));
+
+        let size = CreatePopupMenu().unwrap();
+        for (i, (k, f)) in cfg::SIZES.iter().enumerate() {
+            let label = t(&lang, "m.sizeItem", &[("s", &tr(&format!("size.{k}"))), ("pct", &((f * 100.0).round() as i32).to_string())]);
+            item(size, ID_SIZE + i, &label, str_of(&s, "size") == *k, true);
+        }
+        let _ = AppendMenuW(set_m, MF_POPUP, size.0 as usize, &HSTRING::from(tr("m.size")));
+
+        let langs = CreatePopupMenu().unwrap();
+        for (i, (tag, name, _)) in cfg::LANGS.iter().enumerate() { item(langs, ID_LANG + i, name, lang == *tag, true); }
+        let lname = cfg::LANGS.iter().find(|l| l.0 == lang).map_or("English", |l| l.1);
+        let _ = AppendMenuW(set_m, MF_POPUP, langs.0 as usize, &HSTRING::from(t(&lang, "m.language", &[("l", lname)])));
+
+        // Chinese/Japanese text has exactly one matching voice: offer only that one + Off
+        let voice = CreatePopupMenu().unwrap();
+        let (eff, paired) = (cfg::effective_voice(&s), cfg::voice_for(&lang));
+        for (i, v) in VOICES.iter().enumerate() {
+            if paired.is_none_or(|p| p == *v || *v == "off") { item(voice, ID_VOICE + i, &tr(&format!("v.{v}")), eff == *v, true); }
+        }
+        let _ = AppendMenuW(set_m, MF_POPUP, voice.0 as usize, &HSTRING::from(tr("m.voice")));
+
+        let q = CreatePopupMenu().unwrap();
+        for (i, v) in QUALITIES.iter().enumerate() { item(q, ID_QUALITY + i, &tr(&format!("q.{v}")), str_of(&s, "quality") == *v, true); }
+        let _ = AppendMenuW(set_m, MF_POPUP, q.0 as usize, &HSTRING::from(tr("m.quality")));
+
+        for (i, (k, label)) in FLAGS.iter().enumerate() { item(set_m, ID_FLAG + i, &tr(label), flag(&s, k), false); }
+        let ch = CreatePopupMenu().unwrap();
+        for (i, v) in CHATTERS.iter().enumerate() { item(ch, ID_CHATTER + i, &tr(&format!("chatter.{v}")), str_of(&s, "chatter") == *v, true); }
+        let _ = AppendMenuW(set_m, MF_POPUP, ch.0 as usize, &HSTRING::from(tr("m.chatter")));
+        item(set_m, ID_RESET, &tr("m.reset"), false, false);
+        item(set_m, ID_FILE, &tr("m.file"), false, false);
+        let _ = AppendMenuW(menu, MF_POPUP, set_m.0 as usize, &HSTRING::from(tr("m.settings")));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        item(menu, ID_QUIT, &format!("{} (Rust)", tr("m.quit")), false, false);
+
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0 as usize;
+        let _ = DestroyMenu(menu);   // submenus go with it
+        pick(cmd, &s)
+    }
+}
+
+fn pick(cmd: usize, s: &Settings) -> Pick {
+    match cmd {
+        0 => Pick::None,
+        ID_QUIT => Pick::Quit,
+        ID_TUCK => Pick::Tuck,
+        ID_CASUAL => Pick::Outfit("casual"),
+        ID_PAJAMAS => Pick::Outfit("pajamas"),
+        ID_RESET => { set("pos", Value::Null); Pick::Relayout }
+        ID_FILE => { unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(file().as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); } Pick::None }
+        c if (ID_FLAG..ID_FLAG + FLAGS.len()).contains(&c) => { let k = FLAGS[c - ID_FLAG].0; set(k, (!flag(s, k)).into()); Pick::None }
+        c if (ID_SIZE..ID_SIZE + cfg::SIZES.len()).contains(&c) => { set("size", cfg::SIZES[c - ID_SIZE].0.into()); Pick::Reload }
+        ID_SCREEN => { set("display", "primary".into()); set("pos", Value::Null); Pick::Reload }
+        c if c == ID_SCREEN + 1 => { set("display", "largest".into()); set("pos", Value::Null); Pick::Reload }
+        c if (ID_SCREEN + 10..ID_SCREEN + 100).contains(&c) => { set("display", (c - ID_SCREEN - 10).to_string().into()); set("pos", Value::Null); Pick::Reload }
+        c if (ID_QUALITY..ID_QUALITY + 3).contains(&c) => { set("quality", QUALITIES[c - ID_QUALITY].into()); Pick::Reload }
+        c if (ID_VOICE..ID_VOICE + 3).contains(&c) => { set("voice", VOICES[c - ID_VOICE].into()); Pick::None }
+        c if (ID_CHATTER..ID_CHATTER + 3).contains(&c) => { set("chatter", CHATTERS[c - ID_CHATTER].into()); Pick::None }
+        c if (ID_LANG..ID_LANG + cfg::LANGS.len()).contains(&c) => { set("lang", cfg::LANGS[c - ID_LANG].0.into()); Pick::None }
+        _ => Pick::None,
+    }
+}
+
+/// Tray icon from the app icon (PNG data straight into an HICON; the shell scales it).
+pub fn add_tray(hwnd: HWND) {
+    static ICON: &[u8] = include_bytes!("../../../lilith-pet/icon.png");
+    unsafe {
+        let icon = CreateIconFromResourceEx(ICON, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR).unwrap_or_default();
+        let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_APP_TRAY, hIcon: icon, ..Default::default() };
+        for (d, c) in nid.szTip.iter_mut().zip("Lilith (Rust)".encode_utf16()) { *d = c; }
+        if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() { crate::log_line("tray icon not added"); }
+    }
+}
+
+pub fn remove_tray(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
+    unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &nid); }
+}

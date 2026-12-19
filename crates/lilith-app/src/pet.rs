@@ -37,7 +37,9 @@ pub enum Input { Down(i32, i32), Up, Outfit(&'static str), Sys(&'static str) }
 #[derive(Debug, PartialEq)]
 pub enum Act { None, StartDrag { grab: (i32, i32) } }
 
-enum Then { Idle, Changed }
+enum Then { Idle, Changed, WalkEnd(i32) }
+
+const WALK_SPEED: f64 = 2550.0;   // skeleton units / s, measured from left_casual_walk root motion
 
 struct Down { x: i32, y: i32, head: f64, patted: bool, grab: (i32, i32) }
 
@@ -81,6 +83,10 @@ pub struct Pet {
     pending: Vec<(f64, Later)>, // pet.js setTimeouts
     back_turned: bool,          // a private window is in front (pet.js activity 'back')
     pub tucked: bool,           // peeking from a screen edge: no idle, chatter or reactions
+    pub perched: bool,          // standing on a window's title bar (no walks there)
+    walk: Option<(i32, f64, f64)>,   // (direction, seconds left, sub-pixel carry)
+    /// Physical px the window should move this frame (walk root motion); win.rs takes it.
+    pub walk_step: i32,
 }
 
 enum Later { Comeback(i64), AfternoonNap(i64) }
@@ -90,7 +96,7 @@ impl Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0 }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -245,6 +251,7 @@ impl Pet {
                 if self.patting { self.stop_pat(rig); }
                 if self.dragging { self.dragging = false; self.falling = true; return; }   // keeps the falling loop until landed()
                 if d.patted { return; }
+                if self.walk.is_some() { self.stop_walk(rig); return; }
                 if d.head > 0.0 { self.down = Some(d); self.start_pat(rig); self.down = None; self.stop_pat(rig); return; }   // a click on her head: one pat
                 if self.dozing { let a = self.away_since.map_or(0, |a| Clock::now().ms - a); self.back(rig, a.max(0)); return; }
                 if self.sulking { let head = d.head > 0.0 || ((d.y - v.y) as f64) < v.h * 0.35; self.sulk_click(rig, head); return; }
@@ -291,9 +298,29 @@ impl Pet {
         if rig.has(falled) { self.play(rig, falled); } else { self.idle(rig); }
     }
 
+    /// life.js walk: the rig's root motion moves the window (win.rs applies walk_step), 2.5-6.5 s.
+    pub fn start_walk(&mut self, rig: &mut Rig, dir: i32) {
+        self.busy = true;
+        self.then = None;
+        self.walk = Some((dir, 2.5 + self.rand() * 4.0, 0.0));
+        rig.ctl.animation_state.set_empty_animation(T_FACE, 0.2);
+        let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, if dir < 0 { "left_casual_walk" } else { "right_casual_walk" }, true);
+    }
+
+    /// Walk over, or blocked (screen edge, a click): walk-end pose facing that way, then idle.
+    pub fn stop_walk(&mut self, rig: &mut Rig) {
+        let Some((d, ..)) = self.walk.take() else { return };
+        self.walk_step = 0;
+        match rig.play(if d < 0 { "left_casual_walkend" } else { "right_casual_walkend" }, false) {
+            Some(e) => { self.busy = true; self.then = Some((e, Then::WalkEnd(d))); }
+            None => self.idle(rig),
+        }
+    }
+
     /// pet.js onTuck: she fades out where she stands; everything she was doing ends.
     pub fn tuck_start(&mut self, rig: &mut Rig, on: bool) {
         self.tucked = on;
+        self.walk = None;
         if self.patting { self.stop_pat(rig); }
         if self.sulking { self.end_sulk(rig, false); }
         self.down = None;
@@ -332,6 +359,7 @@ impl Pet {
                 if self.sulking { self.end_sulk(rig, false); }
                 self.dozing = false;
                 self.back_turned = false;
+                self.walk = None;
                 self.talk.mood.drag(false, Clock::now().ms);
                 self.talk.stop();
                 self.dragging = true;
@@ -357,7 +385,11 @@ impl Pet {
             match rig.current(T_BODY) {
                 Some((cur, _)) if cur == e => if rig.finished(e) {
                     let (_, then) = self.then.take().unwrap();
-                    match then { Then::Idle => self.idle(rig), Then::Changed => self.finish_change(rig, false) }
+                    match then {
+                        Then::Idle => self.idle(rig),
+                        Then::Changed => self.finish_change(rig, false),
+                        Then::WalkEnd(d) => self.play(rig, if d < 0 { "left_casual_idle" } else { "right_casual_idle" }),   // stays facing that way a moment
+                    }
                 },
                 _ => { self.then = None; if self.change_to.is_some() { self.finish_change(rig, true); } }
             }
@@ -379,6 +411,13 @@ impl Pet {
         self.apply(rig, said);
         if self.sulking && Clock::now().ms > self.talk.mood.sulk_until { self.end_sulk(rig, false); }
         self.look(rig, v, dt);
+        if let Some((dir, left, carry)) = self.walk.as_mut() {
+            *carry += WALK_SPEED * dt / v.zoom * *dir as f64;   // zoom: skeleton units per physical px
+            self.walk_step = carry.trunc() as i32;
+            *carry -= self.walk_step as f64;
+            *left -= dt;
+            if *left <= 0.0 { self.stop_walk(rig); }
+        }
         if !self.busy && !self.dragging && !self.falling && self.down.is_none() && !self.sulking && !self.dozing && !self.talk.chain_on() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
         act
     }
@@ -392,6 +431,9 @@ impl Pet {
         let bias: &[&str] = match p { "morning" => IDLE_BIAS_MORNING, "evening" => IDLE_BIAS_EVENING, "night" => IDLE_BIAS_NIGHT, _ => &[] };
         let mut pool: Vec<&str> = rig.outfit.actions.to_vec();
         pool.extend(bias.iter().copied().filter(|a| rig.has(a) && (a.contains("pajamas") != casual)));
+        let r = self.rand();
+        // life.js: chair below 0.12, walk below 0.30. shortcut: no sofa/snack yet, those rolls fall through to an action
+        if casual && !self.perched && (0.12..0.30).contains(&r) && rig.has("left_casual_walk") { let d = if self.rand() < 0.5 { -1 } else { 1 }; self.start_walk(rig, d); return; }
         let r = self.rand();
         let a = match self.talk.mood.pool(c.ms, casual, r) { Some(m) => self.pick(m), None => self.pick(&pool) };
         self.play(rig, a);
@@ -687,5 +729,17 @@ mod tests {
         assert_eq!(rig.ctl.skeleton.scale_x(), 1.0);
         step(&mut pet, &mut rig, 600, (0, 0));
         assert_eq!(rig.current(T_BODY).unwrap().1, CASUAL.idle);
+        // walk right: mirrored walk loop, root motion handed to the window; a click ends it facing right, then idle
+        pet.start_walk(&mut rig, 1);
+        step(&mut pet, &mut rig, 2, (0, 0));
+        assert!(pet.walk_step > 0, "walk step {}", pet.walk_step);
+        assert_eq!(rig.ctl.skeleton.scale_x(), -1.0);
+        unsafe { let r = (*rig.ctl.skeleton.c_ptr()).root; assert_eq!((*r).x, (*(*r).data).x); }
+        pet.input(&mut rig, &v, Input::Down(b.0, b.1));
+        pet.input(&mut rig, &v, Input::Up);
+        assert_eq!(rig.current(T_BODY).unwrap().1, "right_casual_walkend");
+        step(&mut pet, &mut rig, 900, (0, 0));
+        assert_eq!(rig.current(T_BODY).unwrap().1, CASUAL.idle);
+        assert_eq!(rig.ctl.skeleton.scale_x(), 1.0);
     }
 }
