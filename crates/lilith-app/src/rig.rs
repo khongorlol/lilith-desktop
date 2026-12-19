@@ -178,6 +178,8 @@ pub struct Rig {
     starts: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,   // track entries started during the last state update
     /// Sound effects to play: the rig's audio events, or a clip for an animation that has none (life.js initVoices).
     pub sounds: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    /// show_text / show_voice events of the opening's show_* gestures (setup.js cue), drained by the pet.
+    pub cues: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     with_audio: HashSet<String>,
     /// While Some: rub_head on this entry loops PAT_START..PAT_END.
     pub pat: Option<usize>,
@@ -242,12 +244,18 @@ impl Rig {
         let q = starts.clone();
         let sounds = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let snd = sounds.clone();
+        let cues = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let cq = cues.clone();
         // Start also fires inside set_animation, and an entry replaced before the next update is disposed: drop it from the queue
         ctl.animation_state.set_listener(move |_, ev| match ev {
             AnimationEvent::Start { track_entry } => q.borrow_mut().push(track_entry.c_ptr() as usize),
             AnimationEvent::Dispose { track_entry } => q.borrow_mut().retain(|&e| e != track_entry.c_ptr() as usize),
             AnimationEvent::Event { track_entry, event, .. } => unsafe {
                 let d = (*event.c_ptr()).data;
+                if track_entry.track_index() == T_BODY && !d.is_null() && !(*d).name.is_null() {
+                    let n = CStr::from_ptr((*d).name).to_string_lossy();
+                    if n.starts_with("show_") { cq.borrow_mut().push(n.into_owned()); }
+                }
                 if track_entry.track_index() == T_BODY && !d.is_null() && !(*d).audioPath.is_null() {
                     let p = CStr::from_ptr((*d).audioPath).to_string_lossy();
                     let k = p.rsplit('/').next().unwrap_or("").trim_end_matches(".mp3").trim_end_matches(".MP3").to_owned();
@@ -260,7 +268,7 @@ impl Rig {
         let (own_eyes, arm_slots, lend, with_audio) = unsafe { rig_tables(data.c_ptr()) };
         let probe = unsafe { spSkeleton_create(data.c_ptr()) };
         let mut rig = Rig { ctl, pages, paths, k, _atlas: atlas, data, outfit: &CASUAL, bedding: false, worn: None, lend, own_eyes, arm_slots,
-            arm_start: HashMap::new(), probe, starts, sounds, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0, tuck_right: false, props: vec![], frame: None, seat_shift: 0.0, head_up: 0.0, held: false };
+            arm_start: HashMap::new(), probe, starts, sounds, cues, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0, tuck_right: false, props: vec![], frame: None, seat_shift: 0.0, head_up: 0.0, held: false };
         rig.apply_outfit(&CASUAL);
         rig.idle();
         rig.load_pages(&rig.pages_for(&CASUAL))?;
@@ -310,6 +318,20 @@ impl Rig {
         }
         self.arm_start.clear();   // start sprites depend on the skin
         self.worn = Some(skin);   // the previous combined skin is freed only after the skeleton let go of it
+    }
+
+    /// Whether an animation keys show_* events (the opening's cue points).
+    pub fn has_cue_events(&self, anim: &str) -> bool {
+        let Some(a) = self.find_anim(anim) else { return false };
+        unsafe {
+            let tl = (*a).timelines;
+            (0..(*tl).size as usize).any(|i| {
+                let t = *(*tl).items.add(i);
+                if (*t).type_0 != SP_TIMELINE_EVENT { return false; }
+                let et = t.cast::<spEventTimeline>();
+                (0..(*t).frameCount as usize).any(|k| { let ev = *(*et).events.add(k); !ev.is_null() && CStr::from_ptr((*(*ev).data).name).to_bytes().starts_with(b"show_") })
+            })
+        }
     }
 
     pub fn has(&self, anim: &str) -> bool { self.data.animations().any(|a| a.name() == anim) }

@@ -132,6 +132,18 @@ impl Talk {
         true
     }
 
+    pub fn has_voice(&self, id: i64) -> bool { self.lines.by_id.get(&id).is_some_and(|l| self.lines.voice(&l.sound_id, &self.voice).is_some()) }
+    /// say_id, but the bubble stays until the next one (the opening's cues).
+    pub fn say_id_sticky(&mut self, id: i64) -> bool {
+        let Some(l) = self.lines.by_id.get(&id) else { return false };
+        let (text, sound) = (resolve(&l.text, &self.vars()), l.sound_id.clone());
+        self.show(&text, 0.0);
+        if let Some(v) = self.lines.voice(&sound, &self.voice) { self.audio.play(&v, true); }
+        true
+    }
+    /// A clip from sfx/ spoken (her mouth), e.g. the opening's hello takes.
+    pub fn speak_clip(&mut self, name: &str) { let p = self.rip.join("sfx").join(format!("{name}.wav")); if p.exists() { self.audio.play(&p, true); } }
+
     /// The game's hello clip (sfx/LillthSayHello_N.wav), in her voice language.
     pub fn hello_clip(&mut self) {
         let n: &[u32] = if self.voice == "cn" { &[1, 2, 4, 5, 7, 10, 12] } else { &[8, 9, 11, 13] };

@@ -32,7 +32,10 @@ impl View {
     }
 }
 
-pub enum Input { Down(i32, i32), Up, Outfit(&'static str), Sys(&'static str) }
+pub enum Input { Down(i32, i32), Up, Outfit(&'static str), Sys(&'static str), Card(String) }
+
+#[path = "opening.rs"]
+pub mod opening;
 
 /// What the window side has to do after a tick.
 #[derive(Debug, PartialEq)]
@@ -119,6 +122,12 @@ pub struct Pet {
     pub sit_req: Option<f32>,
     lie_hello: f64,
     lie_sunk: bool,
+    setup: Option<Box<opening::SetupRun>>,
+    /// The first-run card under her (win.rs shows it; Input::Card answers), and a request to close it.
+    pub card: Option<opening::CardReq>,
+    pub card_close: bool,
+    /// A finished profile for win.rs to save (settings "profile").
+    pub profile_out: Option<serde_json::Value>,
 }
 
 enum Later { Comeback(i64), AfternoonNap(i64), Act(u8) }
@@ -128,7 +137,7 @@ impl Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -274,7 +283,9 @@ impl Pet {
     }
 
     pub fn input(&mut self, rig: &mut Rig, v: &View, ev: Input) {
+        if self.setup.is_some() && matches!(ev, Input::Down(..) | Input::Up | Input::Outfit(_)) { return; }   // the performance runs to its end
         match ev {
+            Input::Card(a) => { if a == "cancel" { self.cancel_setup(rig) } else { self.card_answer(rig, &a) } }
             Input::Down(x, y) => {
                 self.last_touch = self.t;
                 let head = if self.falling { 0.0 } else { self.head_hit(rig, v, x, y) };
@@ -353,7 +364,7 @@ impl Pet {
 
     /// pet.js onClaudeEvent: a Claude Code hook event (already slimmed by the receiver).
     pub fn on_claude(&mut self, rig: &mut Rig, evt: &serde_json::Value) {
-        if self.dragging || self.tucked { return; }
+        if self.dragging || self.tucked || self.setup.is_some() { return; }
         let ev = evt["hook_event_name"].as_str().unwrap_or("");
         let t = &evt["tool_input"];
         if ev != "PreToolUse" {   // Claude needs her: stop walking / wake up (asleep she stays in bed)
@@ -615,6 +626,7 @@ impl Pet {
             *left -= dt;
             if *left <= 0.0 { self.stop_walk(rig); }
         }
+        if self.setup.is_some() { self.setup_tick(rig); }
         self.activity_tick(rig);
         if !self.busy && !self.dragging && !self.falling && self.down.is_none() && !self.sulking && !self.dozing && !self.talk.chain_on() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
         act
@@ -1250,5 +1262,38 @@ mod tests {
         for _ in 0..900 { step(&mut pet, &mut rig, 1, (0, 0)); if pet.activity.is_none() { break; } }
         assert_eq!(pet.sit_req, Some(0.0));
         assert_eq!(rig.current(T_BODY).unwrap().1, CASUAL.idle);
+        // first run: the opening, answering every card; the profile comes out, her clothes come back
+        rig.apply_outfit(&PAJAMAS);
+        pet.idle(&mut rig);
+        pet.start_setup(&mut rig, &rip, Some(12), "khongor", None);
+        let (mut cards, mut texts, mut shows) = (vec![], vec![], std::collections::BTreeSet::new());
+        for _ in 0..60 * 400 {
+            step(&mut pet, &mut rig, 1, (0, 0));
+            if let Some((t, _)) = pet.talk.bubble() { if texts.last() != Some(&t.to_owned()) { texts.push(t.to_owned()); } }
+            if let Some((_, n)) = rig.current(T_BODY) { if n.starts_with("show_") { shows.insert(n); } }
+            if let Some(c) = pet.card.take() {
+                let a = match &c.card {
+                    opening::Card::Text { number: false, .. } if !cards.iter().any(|x: &String| x.starts_with("name")) => "Mi{ra}".to_owned(),
+                    opening::Card::Text { number: false, .. } => "Mira".to_owned(),
+                    opening::Card::Text { number: true, .. } => if c.error.is_empty() { "200".into() } else { "30".into() },
+                    opening::Card::Buttons(b) => b[0].1.clone(),
+                    opening::Card::Birthday { .. } => "03-15".into(),
+                };
+                cards.push(format!("{}:{a}:{}", match c.card { opening::Card::Text { number: false, .. } => "name", opening::Card::Text { .. } => "age", opening::Card::Buttons(_) => "buttons", _ => "bday" }, c.error));
+                pet.input(&mut rig, &v, Input::Card(a));
+            }
+            if !pet.setup_on() { break; }
+        }
+        eprintln!("cards {cards:?}\nshows {shows:?}\nlines {}", texts.len());
+        for t in &texts { eprintln!("  {t}"); }
+        assert!(!pet.setup_on());
+        let p = pet.profile_out.take().expect("profile");
+        assert_eq!(p["name"], "Mira");
+        assert_eq!(p["age"], 30);
+        assert_eq!(p["birthday"], "03-15");
+        assert_eq!(p["gender"], "male");
+        assert!(cards.iter().filter(|c| c.starts_with("buttons")).count() >= 5, "confirm, gender, three questions");
+        assert_eq!(rig.outfit.name, "pajamas");
+        assert!(shows.len() > 5);
     }
 }

@@ -17,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_APP_HOVER: u32 = WM_APP + 1;
 const WM_APP_FATAL: u32 = WM_APP + 2;
+const WM_APP_CARD: u32 = WM_APP + 5;
 const HOTKEY_TUCK: i32 = 1;
 const HOTKEY_TALK: i32 = 2;
 const HOTKEY_CLAUDE: i32 = 3;
@@ -38,6 +39,7 @@ struct Shared {
     pajamas: AtomicBool,
     reload: AtomicBool,
     chat_in: Mutex<Vec<String>>,
+    card: Mutex<Option<pet::opening::CardReq>>,
     driving: AtomicBool,     // a Drive-mode Claude process is running
     stop_drive: AtomicBool,  // kill switch from the menu   // lines typed in the chat box
     hooks: Mutex<std::sync::mpsc::Receiver<serde_json::Value>>,   // Claude Code hook events from the receiver thread   // size / screen / quality changed: the render thread starts over at the new window size
@@ -150,6 +152,7 @@ fn menu_at(hwnd: HWND) {
         Pick::None => {}
         Pick::Quit => unsafe { let _ = DestroyWindow(hwnd); },
         Pick::Tuck => s.input.lock().unwrap().push(pet::Input::Sys("tuck")),
+        Pick::Setup => s.input.lock().unwrap().push(pet::Input::Sys("setup")),
         Pick::Talk => open_chat(hwnd, ""),
         Pick::StopClaude => s.stop_drive.store(true, SeqCst),
         Pick::Outfit(o) => s.input.lock().unwrap().push(pet::Input::Outfit(o)),
@@ -216,6 +219,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_HOTKEY if wp.0 as i32 == HOTKEY_CLAUDE => { open_chat(hwnd, "/cc "); LRESULT(0) }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_TUCK => { s.input.lock().unwrap().push(pet::Input::Sys("tuck")); LRESULT(0) }
         WM_APP_HOVER => { if !PRESSED.get() { set_click_through(hwnd, wp.0 == 0); } LRESULT(0) }
+        WM_APP_CARD => {   // the first-run card: show the one the render thread asked for, or close it
+            match s.card.lock().unwrap().take() {
+                Some(req) => {
+                    let mut r = RECT::default();
+                    unsafe { let _ = GetWindowRect(hwnd, &mut r); }
+                    let dpi = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
+                    crate::cardbox::open((r.left + r.right) / 2, r.bottom - (12.0 * dpi) as i32, dpi, &req, |a| shared().input.lock().unwrap().push(pet::Input::Card(a)));
+                }
+                None => crate::cardbox::close(),
+            }
+            LRESULT(0)
+        }
         WM_APP_FATAL => { unsafe { let _ = DestroyWindow(hwnd); } LRESULT(0) }
         WM_MOVE => {
             let mut r = RECT::default();
@@ -273,6 +288,15 @@ fn work_area_at(hwnd: HWND) -> RECT {
 
 fn local_hour() -> u32 { unsafe { windows::Win32::System::SystemInformation::GetLocalTime().wHour as u32 } }
 
+/// main.js desk: how many things are on your desktop (yours + Public), for her first comment. Only the count.
+fn desk_count() -> Option<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let dirs = [std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join("Desktop")), std::env::var_os("PUBLIC").map(|h| std::path::PathBuf::from(h).join("Desktop"))];
+    let counts: Vec<usize> = dirs.into_iter().flatten().filter(|d| seen.insert(d.to_string_lossy().to_lowercase()))
+        .filter_map(|d| std::fs::read_dir(d).ok()).map(|r| r.flatten().filter(|e| { let n = e.file_name().to_string_lossy().to_lowercase(); n != "desktop.ini" && !n.starts_with('.') }).count()).collect();
+    (!counts.is_empty()).then(|| counts.iter().sum())
+}
+
 fn rip_dir() -> std::path::PathBuf {
     std::env::var_os("LILITH_RIP").map(Into::into).unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("LilithRip"))
 }
@@ -309,7 +333,7 @@ pub fn run() -> std::result::Result<(), String> {
     let (hook_tx, hook_rx) = std::sync::mpsc::channel();
     let port = lilith_core::receiver::port_from_env();
     match lilith_core::receiver::start(port, hook_tx) { Ok(a) => log(&format!("hooks on {a}")), Err(e) => log(&format!("hook port {port} busy: {e}")) }
-    let s = Arc::new(Shared { hooks: Mutex::new(hook_rx), chat_in: Mutex::new(Vec::new()), driving: AtomicBool::new(false), stop_drive: AtomicBool::new(false), hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
+    let s = Arc::new(Shared { hooks: Mutex::new(hook_rx), chat_in: Mutex::new(Vec::new()), card: Mutex::new(None), driving: AtomicBool::new(false), stop_drive: AtomicBool::new(false), hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
         input: Mutex::new(Vec::new()), quit: AtomicBool::new(false), hover: AtomicBool::new(false), tucked: AtomicBool::new(false), pajamas: AtomicBool::new(false), reload: AtomicBool::new(false),
         work_area: Mutex::new(work), error: Mutex::new(None) });
     let _ = SHARED.set(s.clone());
@@ -486,6 +510,10 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         pet.clock_clothes = flag(set, "clockClothes");
         pet.talk.voice = lilith_core::settings::effective_voice(set).to_owned();
         pet.talk.chatter = str_of(set, "chatter");
+        let profile = set.get("profile").and_then(lilith_core::profile::clean);   // her name for you; minors never get the teasing
+        pet.talk.name = profile.as_ref().map(|p| p.name.clone());
+        pet.adult = profile.as_ref().is_none_or(|p| p.age.is_none_or(|a| a >= 18));
+        pet.talk.adult = pet.adult;
         let top = if flag(set, "alwaysOnTop") { HWND_TOPMOST } else { HWND_NOTOPMOST };
         unsafe { let _ = SetWindowPos(hwnd, Some(top), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
     };
@@ -493,8 +521,12 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     pet.check_clock(&mut rig, local_hour());   // at start: just wear the clock's clothes
     pet.check_period(&mut rig, local_hour());
     let o = rig.outfit;
-    pet.play(&mut rig, o.greet);
-    pet.greet(&mut rig);
+    let start_setup = |pet: &mut pet::Pet, rig: &mut rig::Rig, set: &lilith_core::settings::Settings| {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        pet.start_setup(rig, &rip_dir(), desk_count(), &user, set.get("profile").filter(|p| !p.is_null()));
+    };
+    if set.get("profile").and_then(lilith_core::profile::clean).is_none() { start_setup(&mut pet, &mut rig, &set); }   // first launch: the opening instead of hello
+    else { pet.play(&mut rig, o.greet); pet.greet(&mut rig); }
     let mut clock_t = Instant::now();
     let mut sys_t = Instant::now();
     // tuck (main.js setTucked): fade out, move/resize the window, new pose, fade in
@@ -548,6 +580,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         let inputs: Vec<pet::Input> = std::mem::take(&mut *s.input.lock().unwrap());
         for ev in inputs {
             if matches!(ev, pet::Input::Sys("tuck")) { want_tuck = Some((!pet.tucked, false)); continue; }
+            if matches!(ev, pet::Input::Sys("setup")) { if pet.tucked { want_tuck = Some((false, false)); } else { start_setup(&mut pet, &mut rig, &set); } continue; }
             if matches!(ev, pet::Input::Sys("chat-open")) { if pet.tucked { want_tuck = Some((false, false)); } else { pet.call_lilith(&mut rig); } continue; }
             if pet.tucked || tuck_anim.is_some() {
                 // tucked: a click brings her back; nothing else reaches her
@@ -699,6 +732,9 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             s.grab_y.store(grab.1, SeqCst);
             s.dragging.store(true, SeqCst);
         }
+        if let Some(c) = pet.card.take() { *s.card.lock().unwrap() = Some(c); pet.card_close = false; unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_CARD, WPARAM(0), LPARAM(0)); } }
+        if std::mem::take(&mut pet.card_close) { *s.card.lock().unwrap() = None; unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_CARD, WPARAM(0), LPARAM(0)); } }
+        if let Some(p) = pet.profile_out.take() { crate::menu::set_value("profile", p); log("profile saved"); }
         // sofa / bed: a window sized to the pose, feet still on the floor; she vanishes for the jump (pet.js poof)
         if std::mem::take(&mut pet.frame_dirty) && tuck_anim.is_none() {
             reframe(hwnd, s, &rig, &mut gfx, (&mut w, &mut h), &mut normal_rect, (normal_w, normal_h))?;
@@ -742,7 +778,8 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
 
         if let Some((on, auto)) = want_tuck.take() {
             if !auto && !on && auto_tucked { auto_tucked = false; full_dismissed = true; }   // you woke her during a fullscreen: stays out until it ends
-            if tuck_anim.is_some() { pending_tuck = Some(on); }
+            if auto && on && pet.setup_on() { /* the opening runs to its end; she hides once it's done */ }
+            else if tuck_anim.is_some() { pending_tuck = Some(on); }
             else if on != pet.tucked && !s.dragging.load(SeqCst) && fall.is_none() {
                 let (x, y) = (s.win_x.load(SeqCst), s.win_y.load(SeqCst));
                 let (to, right) = if on {

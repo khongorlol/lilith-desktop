@@ -65,6 +65,7 @@ const ID_RESET: usize = 5;
 const ID_FILE: usize = 6;
 const ID_TALK: usize = 7;
 const ID_STOP_CC: usize = 8;
+const ID_ABOUT: usize = 9;
 const ID_FLAG: usize = 100;      // + index into FLAGS
 const ID_SIZE: usize = 200;      // + index into SIZES
 const ID_SCREEN: usize = 300;    // 300 primary, 301 largest, 310 + monitor index
@@ -79,7 +80,7 @@ const VOICES: [&str; 3] = ["jp", "cn", "off"];
 const CHATTERS: [&str; 3] = ["chatty", "normal", "quiet"];
 
 /// What a menu pick asks of the app.
-pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload }
+pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload, Setup }
 
 unsafe fn item(m: HMENU, id: usize, text: &str, checked: bool, radio: bool) {
     let _ = AppendMenuW(m, MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED }, id, &HSTRING::from(text));
@@ -140,6 +141,8 @@ pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, driving: bool, screens: &[S
         let ch = CreatePopupMenu().unwrap();
         for (i, v) in CHATTERS.iter().enumerate() { item(ch, ID_CHATTER + i, &tr(&format!("chatter.{v}")), str_of(&s, "chatter") == *v, true); }
         let _ = AppendMenuW(set_m, MF_POPUP, ch.0 as usize, &HSTRING::from(tr("m.chatter")));
+        let who = s.get("profile").and_then(lilith_core::profile::clean).map(|p| p.name);
+        item(set_m, ID_ABOUT, &who.map_or_else(|| tr("m.about"), |n| t(&lang, "m.aboutName", &[("name", &n)])), false, false);
         item(set_m, ID_RESET, &tr("m.reset"), false, false);
         item(set_m, ID_FILE, &tr("m.file"), false, false);
         let _ = AppendMenuW(menu, MF_POPUP, set_m.0 as usize, &HSTRING::from(tr("m.settings")));
@@ -162,6 +165,7 @@ fn pick(cmd: usize, s: &Settings) -> Pick {
         ID_TUCK => Pick::Tuck,
         ID_TALK => Pick::Talk,
         ID_STOP_CC => Pick::StopClaude,
+        ID_ABOUT => Pick::Setup,
         ID_CASUAL => Pick::Outfit("casual"),
         ID_PAJAMAS => Pick::Outfit("pajamas"),
         ID_RESET => { set("pos", Value::Null); Pick::Relayout }
