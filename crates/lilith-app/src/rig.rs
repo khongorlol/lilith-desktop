@@ -184,7 +184,17 @@ pub struct Rig {
     /// Head turn toward the cursor, -1..1 each (applied on face_front after the animation).
     pub look: (f32, f32),
     looked: Option<(f32, f32)>,
+    /// pet.js smoothLoop: each pass of this body animation is queued as a new entry crossfading out of the last.
+    smooth: Option<String>,
+    /// Tucked lean toward the visible side, degrees (eased toward lean_to).
+    lean: f32,
+    pub lean_to: f32,
 }
+
+pub const PEEK_IDLE: &str = "stand_casual_peek_idle";
+const LOOP_MIX: f32 = 0.8;
+const LEAN_DEG: f32 = 12.0;
+const LEAN_SHIFT: f32 = 220.0;   // skeleton units toward the hidden side
 
 static NEXT_PAGE: AtomicUsize = AtomicUsize::new(0);
 static PAGE_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -232,7 +242,7 @@ impl Rig {
         let (own_eyes, arm_slots, lend, with_audio) = unsafe { rig_tables(data.c_ptr()) };
         let probe = unsafe { spSkeleton_create(data.c_ptr()) };
         let mut rig = Rig { ctl, pages, paths, k, _atlas: atlas, data, outfit: &CASUAL, bedding: false, worn: None, lend, own_eyes, arm_slots,
-            arm_start: HashMap::new(), probe, starts, sounds, with_audio, pat: None, look: (0.0, 0.0), looked: None };
+            arm_start: HashMap::new(), probe, starts, sounds, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0 };
         rig.apply_outfit(&CASUAL);
         rig.idle();
         rig.load_pages(&rig.pages_for(&CASUAL))?;
@@ -362,6 +372,9 @@ impl Rig {
                 let clip = ANIM_CLIP.iter().find(|(a, _)| *a == name).map_or(name.as_str(), |(_, c)| c);
                 self.sounds.borrow_mut().push(clip.to_owned());   // the caller skips names without a file
             }
+            if self.smooth.as_deref() == Some(name.as_str()) {
+                let _ = self.ctl.animation_state.add_animation_by_name(T_BODY, &name, false, 0.0);
+            }
             if self.own_eyes.contains(&name) && self.current(T_FACE).is_some_and(|(_, f)| f != BLINK) {
                 self.ctl.animation_state.set_empty_animation(T_FACE, 0.1);
             }
@@ -390,6 +403,14 @@ impl Rig {
             }
         }
         self.ctl.animation_state.apply(&mut self.ctl.skeleton);
+        // root isn't keyed by any peek/idle animation: the lean is ours
+        self.lean += (self.lean_to - self.lean) * (dt * 5.0).min(1.0);
+        if self.lean.abs() > 0.05 || self.lean_to != 0.0 {
+            unsafe { let r = (*self.ctl.skeleton.c_ptr()).root; (*r).rotation = -self.lean; (*r).x = -LEAN_SHIFT * self.lean / LEAN_DEG; }
+        } else if self.lean != 0.0 {
+            self.lean = 0.0;
+            unsafe { let r = (*self.ctl.skeleton.c_ptr()).root; (*r).rotation = 0.0; (*r).x = 0.0; }
+        }
         if let Some(f) = face {
             if self.look.0.abs() >= 0.002 || self.look.1.abs() >= 0.002 {
                 let (x, y) = (self.look.0 * LOOK_X * self.ctl.skeleton.scale_x(), self.look.1 * LOOK_Y);   // mirrored skeleton: +x is screen-left
@@ -399,6 +420,30 @@ impl Rig {
         }
         self.ctl.skeleton.update(dt);
         self.ctl.skeleton.update_world_transform(Physics::Update);
+    }
+
+    /// pet.js onTuckComplete: rebuild the pose while she's faded out. Tucked: the peek loop (keys its own eyes and
+    /// blink), mirrored on the right edge so she faces into the screen, leaning so both eyes show. Back: plain standing.
+    pub fn tuck_pose(&mut self, on: bool, right: bool) {
+        self.pat = None;
+        self.look = (0.0, 0.0);
+        self.looked = None;
+        self.ctl.animation_state.clear_tracks();
+        self.ctl.skeleton.set_to_setup_pose();
+        let sk = self.ctl.skeleton.c_ptr();
+        unsafe { (*sk).scaleX = if on && right { -1.0 } else { 1.0 }; }
+        if on && self.has(PEEK_IDLE) {
+            unsafe { spAnimationStateData_setMixByName((*self.ctl.animation_state.c_ptr()).data, c"stand_casual_peek_idle".as_ptr(), c"stand_casual_peek_idle".as_ptr(), LOOP_MIX); }
+            self.smooth = Some(PEEK_IDLE.into());
+            let _ = self.ctl.animation_state.set_animation_by_name(T_BODY, PEEK_IDLE, false);
+            self.lean_to = LEAN_DEG;
+        } else {
+            self.smooth = None;
+            self.lean = 0.0;
+            self.lean_to = 0.0;
+            unsafe { let r = (*sk).root; (*r).rotation = 0.0; (*r).x = (*(*r).data).x; (*r).y = (*(*r).data).y; }
+            self.idle();
+        }
     }
 
     pub fn renderables(&mut self) -> Vec<SkeletonCombinedRenderable> { self.ctl.combined_renderables() }

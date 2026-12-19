@@ -20,6 +20,10 @@ const WM_APP_FATAL: u32 = WM_APP + 2;
 const ID_QUIT: usize = 1;
 const ID_CASUAL: usize = 2;
 const ID_PAJAMAS: usize = 3;
+const ID_TUCK: usize = 4;
+const HOTKEY_TUCK: i32 = 1;
+const TUCK_FADE: f64 = 0.25;   // s: fade out, move the window at TUCK_MOVE, fade back in
+const TUCK_MOVE: f64 = 0.42;
 
 /// State shared between the UI and render threads (physical pixels).
 struct Shared {
@@ -32,6 +36,7 @@ struct Shared {
     input: Mutex<Vec<pet::Input>>,   // UI thread -> render thread: presses, releases, menu picks
     quit: AtomicBool,
     hover: AtomicBool,
+    tucked: AtomicBool,
     work_area: Mutex<RECT>,
     error: Mutex<Option<String>>,
 }
@@ -77,13 +82,47 @@ fn monitors() -> Vec<Monitor> {
     v
 }
 
-/// Initial bounds via lilith-core layout (DIP), converted to the chosen monitor's physical pixels.
-fn initial_bounds(settings: &lilith_core::settings::Settings) -> (RECT, RECT, f64) {
-    use lilith_core::settings::{layout, Display, Rect};
+/// Monitors as lilith-core Displays (DIP rects; id = index into the monitor list).
+fn displays() -> (Vec<Monitor>, Vec<lilith_core::settings::Display>) {
+    use lilith_core::settings::{Display, Rect};
     let mons = monitors();
     let dip = |r: RECT, s: f64| Rect { x: r.left as f64 / s, y: r.top as f64 / s, width: (r.right - r.left) as f64 / s, height: (r.bottom - r.top) as f64 / s };
-    let displays: Vec<Display> = mons.iter().enumerate().map(|(i, m)| Display { id: i.to_string(), bounds: dip(m.rect, m.scale), work_area: dip(m.work, m.scale),
+    let displays = mons.iter().enumerate().map(|(i, m)| Display { id: i.to_string(), bounds: dip(m.rect, m.scale), work_area: dip(m.work, m.scale),
         scale_factor: m.scale, size: ((m.rect.right - m.rect.left) as f64 / m.scale, (m.rect.bottom - m.rect.top) as f64 / m.scale) }).collect();
+    (mons, displays)
+}
+
+fn monitor_at(mons: &[Monitor], x: i32, y: i32) -> usize {
+    let d = |r: &RECT| { let dx = (r.left - x).max(x - r.right + 1).max(0); let dy = (r.top - y).max(y - r.bottom + 1).max(0); dx as i64 * dx as i64 + dy as i64 * dy as i64 };
+    (0..mons.len()).min_by_key(|&i| d(&mons[i].rect)).unwrap_or(0)
+}
+
+/// Tucked window (physical px) for her h px tall window centred at cx: most of her past the free screen edge.
+/// Returns (rect, on the right edge).
+fn tuck_rect(cx: i32, cy: i32, h: i32) -> (RECT, bool) {
+    let (mons, ds) = displays();
+    let i = monitor_at(&mons, cx, cy);
+    let (m, d) = (&mons[i], &ds[i]);
+    let cx_dip = d.work_area.x + (cx - m.work.left) as f64 / m.scale;
+    let r = lilith_core::settings::tuck_bounds(&ds, d, h as f64 / m.scale, cx_dip);
+    let left = m.work.left + ((r.x - d.work_area.x) * m.scale).round() as i32;
+    let rect = RECT { left, top: m.work.bottom - h, right: left + (r.width * m.scale).round() as i32, bottom: m.work.bottom };
+    (rect, r.x + r.width / 2.0 > d.work_area.x + d.work_area.width / 2.0)
+}
+
+/// Back from the edge to where she stood, kept on that screen's work area.
+fn untuck_rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    let (mons, _) = displays();
+    let wa = mons[monitor_at(&mons, x + w / 2, y + h / 2)].work;
+    let x = x.clamp(wa.left, (wa.right - w).max(wa.left));
+    let y = y.clamp(wa.top, (wa.bottom - h).max(wa.top));
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+/// Initial bounds via lilith-core layout (DIP), converted to the chosen monitor's physical pixels.
+fn initial_bounds(settings: &lilith_core::settings::Settings) -> (RECT, RECT, f64) {
+    use lilith_core::settings::layout;
+    let (mons, displays) = displays();
     let primary = mons.iter().position(|m| m.primary).unwrap_or(0).to_string();
     let (d, b) = layout(&displays, &primary, settings);
     let m = &mons[d.id.parse::<usize>().unwrap()];
@@ -122,6 +161,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_RBUTTONUP => {
             unsafe {
                 let menu = CreatePopupMenu().unwrap();
+                let _ = AppendMenuW(menu, MF_STRING, ID_TUCK, if s.tucked.load(SeqCst) { w!("Wake up\tCtrl+Alt+C") } else { w!("Tuck away\tCtrl+Alt+C") });
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                 let _ = AppendMenuW(menu, MF_STRING, ID_CASUAL, w!("Outfit: casual"));
                 let _ = AppendMenuW(menu, MF_STRING, ID_PAJAMAS, w!("Outfit: pajamas"));
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -134,11 +175,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     ID_QUIT => { let _ = DestroyWindow(hwnd); }
                     ID_CASUAL => s.input.lock().unwrap().push(pet::Input::Outfit("casual")),
                     ID_PAJAMAS => s.input.lock().unwrap().push(pet::Input::Outfit("pajamas")),
+                    ID_TUCK => s.input.lock().unwrap().push(pet::Input::Sys("tuck")),
                     _ => {}
                 }
             }
             LRESULT(0)
         }
+        WM_HOTKEY if wp.0 as i32 == HOTKEY_TUCK => { s.input.lock().unwrap().push(pet::Input::Sys("tuck")); LRESULT(0) }
         WM_APP_HOVER => { if !PRESSED.get() { set_click_through(hwnd, wp.0 == 0); } LRESULT(0) }
         WM_APP_FATAL => { unsafe { let _ = DestroyWindow(hwnd); } LRESULT(0) }
         WM_MOVE => {
@@ -187,6 +230,14 @@ fn idle_secs() -> f64 {
     now.wrapping_sub(li.dwTime) as f64 / 1000.0
 }
 
+/// Work area of the monitor her window is on now.
+fn work_area_at(hwnd: HWND) -> RECT {
+    let m = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { let _ = GetMonitorInfoW(m, &mut mi); }
+    mi.rcWork
+}
+
 fn local_hour() -> u32 { unsafe { windows::Win32::System::SystemInformation::GetLocalTime().wHour as u32 } }
 
 fn rip_dir() -> std::path::PathBuf {
@@ -215,7 +266,7 @@ pub fn run() -> std::result::Result<(), String> {
     }
     let (w, h) = ((bounds.right - bounds.left) as u32, (bounds.bottom - bounds.top) as u32);
     let s = Arc::new(Shared { hwnd: AtomicU32::new(0), win_x: AtomicI32::new(bounds.left), win_y: AtomicI32::new(bounds.top), dragging: AtomicBool::new(false), grab_x: AtomicI32::new(0), grab_y: AtomicI32::new(0),
-        input: Mutex::new(Vec::new()), quit: AtomicBool::new(false), hover: AtomicBool::new(false),
+        input: Mutex::new(Vec::new()), quit: AtomicBool::new(false), hover: AtomicBool::new(false), tucked: AtomicBool::new(false),
         work_area: Mutex::new(work), error: Mutex::new(None) });
     let _ = SHARED.set(s.clone());
 
@@ -231,6 +282,10 @@ pub fn run() -> std::result::Result<(), String> {
     s.hwnd.store(hwnd.0 as usize as u32, SeqCst);
     unsafe { let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd, windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION); }
     log(&format!("start {}x{} at {},{} scale {scale}", w, h, bounds.left, bounds.top));
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
+        if RegisterHotKey(Some(hwnd), HOTKEY_TUCK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C' as u32).is_err() { log("Ctrl+Alt+C is taken by another app"); }
+    }
 
     let rs = s.clone();
     let render = std::thread::Builder::new().name("render".into()).spawn(move || {
@@ -283,6 +338,7 @@ fn upload(gfx: &mut Gfx, rig: &mut rig::Rig) -> std::result::Result<usize, Strin
 }
 
 fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
+    let (mut w, normal_w) = (w, w);
     let hwnd = HWND(s.hwnd.load(SeqCst) as usize as _);
     let t0 = Instant::now();
     let scale_tex = rig::texture_scale(h as f64, QUALITY.load(SeqCst));
@@ -294,7 +350,15 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
     let dpi = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
     let mut last = Instant::now();
     let mut prev_pos = (s.win_x.load(SeqCst), s.win_y.load(SeqCst));
-    let mut fall: Option<(motion::Fall, i32)> = None;
+    let mut fall: Option<(motion::Fall, i32, Option<u64>)> = None;
+    let mut perch: Option<(u64, i32)> = None;   // window id she stands on, her x offset from its left edge
+    let mut wins: Vec<lilith_core::settings::WinRect> = vec![];
+    let mut drop_now = false;
+    let desk = crate::desk::watch(hwnd);
+    let (mut desk_t, mut fg_t) = (Instant::now(), Instant::now());
+    let mut last_fg: Option<crate::desk::Fg> = None;
+    let (mut fg_kind, mut fg_private, mut fg_told, mut fg_since) = (None::<&'static str>, false, false, Instant::now());
+    let mut fg_said: std::collections::HashMap<&'static str, Instant> = std::collections::HashMap::new();
     let mut hover = false;
     let mut frames = 0u32;
     let mut stat_t = Instant::now();
@@ -311,6 +375,14 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
     pet.greet(&mut rig);
     let mut clock_t = Instant::now();
     let mut sys_t = Instant::now();
+    // tuck (main.js setTucked): fade out, move/resize the window, new pose, fade in
+    struct TuckAnim { on: bool, t: f64, to: RECT, right: bool, moved: bool }
+    let mut tuck_anim: Option<TuckAnim> = None;
+    let mut want_tuck: Option<(bool, bool)> = None;   // (tucked, automatic)
+    let mut pending_tuck: Option<bool> = None;
+    let mut tuck_return: Option<(i32, i32)> = None;
+    let (mut auto_tucked, mut full_dismissed, mut fg_full) = (false, false, false);
+    let mut alpha = 1f32;
     while !s.quit.load(SeqCst) {
         let now = Instant::now();
         let dt = (now - last).as_secs_f64();
@@ -327,21 +399,38 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
         if clock_t.elapsed().as_secs() >= 30 { clock_t = Instant::now(); pet.check_clock(&mut rig, local_hour()); pet.check_period(&mut rig, local_hour()); pet.pillow_expired(&mut rig); }
         let inputs: Vec<pet::Input> = std::mem::take(&mut *s.input.lock().unwrap());
         for ev in inputs {
+            if matches!(ev, pet::Input::Sys("tuck")) { want_tuck = Some((!pet.tucked, false)); continue; }
+            if pet.tucked || tuck_anim.is_some() {
+                // tucked: a click brings her back; nothing else reaches her
+                if matches!(ev, pet::Input::Down(..)) && tuck_anim.is_none() { want_tuck = Some((false, false)); }
+                if matches!(ev, pet::Input::Down(..) | pet::Input::Up) { continue; }
+            }
             let was = pet.dragging;
             pet.input(&mut rig, &view, ev);
             if was && !pet.dragging {
-                // released: fall to the work area floor
                 s.dragging.store(false, SeqCst);
-                let wa = *s.work_area.lock().unwrap();
-                let y = s.win_y.load(SeqCst);
-                let floor = wa.bottom - h as i32;
-                let f = motion::Fall::new(y as f64, floor as f64, (wa.bottom - wa.top) as f64);
-                let in_air = (y - floor).abs() > 2;
-                pet.fall_start(&mut rig, in_air);
-                if in_air { fall = Some((f, s.win_x.load(SeqCst))); } else if y != floor {
-                    unsafe { let _ = SetWindowPos(hwnd, None, s.win_x.load(SeqCst), floor, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); }
+                drop_now = true;
+            }
+        }
+        // released or perch lost: fall onto the nearest title bar under her feet, else the floor of the screen she's on
+        if drop_now {
+            drop_now = false;
+            perch = None;
+            let wa = work_area_at(hwnd);
+            let x = lilith_core::settings::clamp_x(s.win_x.load(SeqCst) as f64, w as f64, &lilith_core::settings::Rect { x: wa.left as f64, y: wa.top as f64, width: (wa.right - wa.left) as f64, height: (wa.bottom - wa.top) as f64 }) as i32;
+            let y = s.win_y.load(SeqCst);
+            let (top, id) = lilith_core::settings::landing(&wins, x as f64 + w as f64 / 2.0, (y + h as i32) as f64, wa.bottom as f64);
+            let floor = top as i32 - h as i32;
+            let in_air = y < floor - 2;
+            pet.fall_start(&mut rig, in_air);
+            if in_air { fall = Some((motion::Fall::new(y as f64, floor as f64, (wa.bottom - wa.top) as f64), x, id)); }
+            else {
+                if (x, y) != (s.win_x.load(SeqCst), floor) {
+                    unsafe { let _ = SetWindowPos(hwnd, None, x, floor, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); }
+                    s.win_x.store(x, SeqCst);
                     s.win_y.store(floor, SeqCst);
                 }
+                perch = id.and_then(|id| wins.iter().find(|r| r.id == id)).map(|r| (r.id, x - r.x as i32));
             }
         }
         if let pet::Act::StartDrag { grab } = pet.tick(&mut rig, &view, (cur.x, cur.y), dt) {
@@ -350,12 +439,110 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
             s.grab_y.store(grab.1, SeqCst);
             s.dragging.store(true, SeqCst);
         }
-        if let Some((f, x)) = fall.as_mut() {
+        if let Some((f, x, id)) = fall.as_mut() {
             let landed = f.step(dt);
             let y = f.y.round() as i32;
             unsafe { let _ = SetWindowPos(hwnd, None, *x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); }
+            s.win_x.store(*x, SeqCst);
             s.win_y.store(y, SeqCst);
-            if landed { fall = None; pet.landed(&mut rig); }
+            if landed {
+                let (x, id) = (*x, *id);
+                fall = None;
+                perch = id.and_then(|id| wins.iter().find(|r| r.id == id)).map(|r| (r.id, x - r.x as i32));
+                pet.landed(&mut rig);
+            }
+        }
+
+        if let Some((on, auto)) = want_tuck.take() {
+            if !auto && !on && auto_tucked { auto_tucked = false; full_dismissed = true; }   // you woke her during a fullscreen: stays out until it ends
+            if tuck_anim.is_some() { pending_tuck = Some(on); }
+            else if on != pet.tucked && !s.dragging.load(SeqCst) && fall.is_none() {
+                let (x, y) = (s.win_x.load(SeqCst), s.win_y.load(SeqCst));
+                let (to, right) = if on {
+                    tuck_return = Some((x, y));
+                    tuck_rect(x + w as i32 / 2, y + h as i32 / 2, h as i32)
+                } else {
+                    let (rx, ry) = tuck_return.unwrap_or((x, y));
+                    (untuck_rect(rx, ry, normal_w as i32, h as i32), false)
+                };
+                if on && auto { auto_tucked = true; }
+                perch = None;
+                pet.tuck_start(&mut rig, on);
+                s.tucked.store(on, SeqCst);
+                tuck_anim = Some(TuckAnim { on, t: 0.0, to, right, moved: false });
+            }
+        }
+        if let Some(a) = tuck_anim.as_mut() {
+            a.t += dt;
+            if !a.moved && a.t >= TUCK_MOVE {
+                a.moved = true;
+                let r = a.to;
+                unsafe { let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE); }
+                s.win_x.store(r.left, SeqCst);
+                s.win_y.store(r.top, SeqCst);
+                prev_pos = (r.left, r.top);   // a teleport, not motion: no hair swing
+                w = (r.right - r.left) as u32;
+                gfx.resize(w, h).map_err(|e| format!("resize: {e}"))?;
+                pet.tuck_done(&mut rig, a.on, a.right);
+            }
+            alpha = if a.moved { ((a.t - TUCK_MOVE) / TUCK_FADE).min(1.0) as f32 } else { (1.0 - a.t / TUCK_FADE).max(0.0) as f32 };
+            if a.moved && a.t >= TUCK_MOVE + TUCK_FADE {
+                tuck_anim = None;
+                alpha = 1.0;
+                if let Some(p) = pending_tuck.take() { want_tuck = Some((p, true)); }
+            }
+        }
+
+        // the desktop: windows to stand on (every 150 ms), the app in front (every second)
+        if desk_t.elapsed().as_millis() >= 150 {
+            desk_t = Instant::now();
+            wins = desk.lock().map(|g| g.0.clone()).unwrap_or_default();
+            if let Some((id, dx)) = perch {
+                if s.dragging.load(SeqCst) || fall.is_some() { perch = None; }
+                else {
+                    match wins.iter().find(|r| r.id == id) {
+                        Some(r) if !r.max => {
+                            let (nx, ny) = (r.x as i32 + dx, r.y as i32 - h as i32);
+                            if (nx, ny) != (s.win_x.load(SeqCst), s.win_y.load(SeqCst)) {
+                                unsafe { let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); }
+                                s.win_x.store(nx, SeqCst);
+                                s.win_y.store(ny, SeqCst);
+                            }
+                        }
+                        _ => { perch = None; drop_now = true; }   // closed, minimised or maximised
+                    }
+                }
+            }
+        }
+        if fg_t.elapsed().as_millis() >= 1000 {
+            fg_t = Instant::now();
+            let fg = desk.lock().ok().and_then(|g| g.1.clone());
+            if fg != last_fg {
+                // titles never leave this block: only the kind / private flag go on
+                let (exe, title) = fg.as_ref().map_or(("", ""), |f| (f.exe.as_str(), f.title.as_str()));
+                let snipping = ["SnippingTool", "ScreenClippingHost", "ScreenSketch", "ScreenCaptureHost"].iter().any(|n| n.eq_ignore_ascii_case(exe));
+                if !snipping {
+                    let private = lilith_core::apps::is_private(exe, title);
+                    if private != fg_private { fg_private = private; pet.on_private(&mut rig, private); }
+                    let kind = lilith_core::apps::app_kind(exe, title);
+                    if kind != fg_kind { fg_kind = kind; fg_since = Instant::now(); fg_told = false; }
+                    // fullscreen (a game, a film, F11): she hides at the edge by herself and comes back when it ends
+                    if let Some(f) = &fg {
+                        if f.full != fg_full {
+                            fg_full = f.full;
+                            if f.full { if !pet.tucked && !full_dismissed { want_tuck = Some((true, true)); } }
+                            else { full_dismissed = false; if auto_tucked { auto_tucked = false; want_tuck = Some((false, true)); } }
+                        }
+                    }
+                    last_fg = fg;
+                }
+            }
+            if let Some(k) = fg_kind {
+                if !fg_told && fg_since.elapsed().as_secs() >= 8 {
+                    fg_told = true;
+                    if fg_said.get(k).is_none_or(|t: &Instant| t.elapsed().as_secs() >= 1800) { fg_said.insert(k, Instant::now()); pet.on_app(&mut rig, k); }
+                }
+            }
         }
 
         // drag: follow the cursor once per frame, right before this frame is drawn, so window and pixels move together
@@ -385,8 +572,7 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
             let (lx, ly) = ((p.x - pos.0) as f64, (p.y - pos.1) as f64);
             let inside = lx >= 0.0 && ly >= 0.0 && lx < w as f64 && ly < h as f64;
             let now_hover = inside && {
-                let sx = rig.ctl.skeleton.scale_x() as f64;
-                let wx = (cx + (lx - w as f64 / 2.0) * zoom) * sx;
+                let wx = cx + (lx - w as f64 / 2.0) * zoom;   // world x; a mirrored skeleton's vertices are already mirrored
                 let wy = cy - (ly - h as f64 / 2.0) * zoom;
                 rig::hit(&rs, &rig.pages, wx as f32, wy as f32)
             };
@@ -397,7 +583,7 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
             }
         }
 
-        gfx.draw(&rs, (zoom, cx, cy), false).map_err(|e| format!("draw: {e}"))?;
+        gfx.draw(&rs, (zoom, cx, cy), false, alpha).map_err(|e| format!("draw: {e}"))?;
         if let Some((text, opacity)) = pet.talk.bubble() {
             // bottom edge 10 px above the top of her hair (pet.js layoutUi)
             let top = rs.iter().flat_map(|r| r.vertices.iter()).map(|v| v[1]).fold(f32::MIN, f32::max) as f64;

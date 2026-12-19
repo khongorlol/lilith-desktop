@@ -9,6 +9,8 @@ mod pet;
 mod rig;
 mod talk;
 #[cfg(windows)]
+mod desk;
+#[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
 mod win;

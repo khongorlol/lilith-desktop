@@ -79,6 +79,8 @@ pub struct Pet {
     locked: bool,
     night: lilith_life::mood::Night,
     pending: Vec<(f64, Later)>, // pet.js setTimeouts
+    back_turned: bool,          // a private window is in front (pet.js activity 'back')
+    pub tucked: bool,           // peeking from a screen edge: no idle, chatter or reactions
 }
 
 enum Later { Comeback(i64), AfternoonNap(i64) }
@@ -88,7 +90,7 @@ impl Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![] }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -107,6 +109,7 @@ impl Pet {
     /// A spoken node's expression and action (dialogue.js runNode/doAction), plus her talking mouth.
     fn apply(&mut self, rig: &mut Rig, said: Option<Said>) -> bool {
         let Some(said) = said else { return false };
+        if self.tucked { return false; }   // shortcut: tucked she stays quiet here; direct say_line paths (night nag) can still speak
         if rig.has("talk_happy_short") {
             let _ = rig.ctl.animation_state.set_animation_by_name(T_MOUTH, "talk_happy_short", false);
             rig.ctl.animation_state.add_empty_animation(T_MOUTH, 0.2, 0.0);
@@ -288,6 +291,27 @@ impl Pet {
         if rig.has(falled) { self.play(rig, falled); } else { self.idle(rig); }
     }
 
+    /// pet.js onTuck: she fades out where she stands; everything she was doing ends.
+    pub fn tuck_start(&mut self, rig: &mut Rig, on: bool) {
+        self.tucked = on;
+        if self.patting { self.stop_pat(rig); }
+        if self.sulking { self.end_sulk(rig, false); }
+        self.down = None;
+        self.dozing = false;
+        self.back_turned = false;
+        self.then = None;
+        self.busy = true;
+        self.talk.stop();
+        rig.ctl.animation_state.set_empty_animation(T_FACE, 0.15);
+        rig.ctl.animation_state.set_empty_animation(T_MOUTH, 0.15);
+    }
+
+    /// pet.js onTuckComplete: the window has moved; the new pose is built before she fades back in.
+    pub fn tuck_done(&mut self, rig: &mut Rig, on: bool, right: bool) {
+        rig.tuck_pose(on, right);
+        if on { self.busy = true; } else { let g = rig.outfit.greet; self.play(rig, g); }
+    }
+
     /// Caught mid-fall.
     pub fn caught(&mut self) { self.falling = false; }
 
@@ -307,6 +331,7 @@ impl Pet {
                 if self.change_to.is_some() { self.finish_change(rig, true); }   // dragged mid-change: just swap the skin
                 if self.sulking { self.end_sulk(rig, false); }
                 self.dozing = false;
+                self.back_turned = false;
                 self.talk.mood.drag(false, Clock::now().ms);
                 self.talk.stop();
                 self.dragging = true;
@@ -446,6 +471,39 @@ impl Pet {
         let s = self.talk.fire_ids(&ids);
         if !self.apply(rig, s) { let s = self.talk.fire("Greet", None, false); self.apply(rig, s); }
     }
+
+    /// What you're using, after 8 s in front (main.js onForeground; at most every 30 min per kind there).
+    pub fn on_app(&mut self, rig: &mut Rig, kind: &str) {
+        if self.dragging || self.busy || self.sulking || self.dozing || self.talk.chain_on() || self.change_to.is_some() || self.rand() > 0.6 * self.talk.rate() { return; }
+        let h = Clock::now().hour;
+        match kind {
+            "coding" => { if h >= 23 || h < 5 { self.talk.say_id(2051300); } else { let s = self.talk.fire("AppAwareCoding", None, false); self.apply(rig, s); } }
+            "video" => { let s = self.talk.fire("AppAwareVideo", None, false); self.apply(rig, s); }
+            "browsing" => { self.talk.say_id(2051297); }
+            "design" => { self.talk.say_id(2051298); }
+            "chat" => { self.talk.say_id(2051299); }
+            _ => {}
+        }
+    }
+
+    /// A private window in front (password manager, private browsing, sign-in): she turns her back until you leave it.
+    pub fn on_private(&mut self, rig: &mut Rig, on: bool) {
+        if on {
+            if self.busy || self.dragging || self.sulking || self.dozing || self.talk.chain_on() || !std::ptr::eq(rig.outfit, &CASUAL) { return; }
+            self.back_turned = true;
+            self.busy = true;
+            self.then = None;
+            self.talk.stop();
+            let st = &mut rig.ctl.animation_state;
+            st.set_empty_animation(T_FACE, 0.2);
+            let _ = st.set_animation_by_name(T_BODY, "stand_casual_back_prepare", false);
+            let _ = st.add_animation_by_name(T_BODY, "stand_casual_back", true, 0.0);
+        } else if self.back_turned {
+            self.back_turned = false;
+            self.idle(rig);
+        }
+    }
+
 
     /// alive.js nag: still up after midnight. 1 a yawn, 2 tense, 3 a pout, 4 her back to you until you go to bed.
     fn nag(&mut self, rig: &mut Rig, n: u32) {
@@ -618,5 +676,16 @@ mod tests {
         pet.input(&mut rig, &v, Input::Outfit("casual"));
         step(&mut pet, &mut rig, 600, (0, 0));
         assert_eq!(rig.outfit.name, "casual");
+        // tuck on the right edge: mirrored peek loop that keeps queueing itself; untuck: greet then idle
+        pet.tuck_start(&mut rig, true);
+        pet.tuck_done(&mut rig, true, true);
+        step(&mut pet, &mut rig, 1500, (0, 0));   // 25 s: several peek passes
+        assert_eq!(rig.current(T_BODY).unwrap().1, rig::PEEK_IDLE);
+        assert_eq!(rig.ctl.skeleton.scale_x(), -1.0);
+        pet.tuck_start(&mut rig, false);
+        pet.tuck_done(&mut rig, false, false);
+        assert_eq!(rig.ctl.skeleton.scale_x(), 1.0);
+        step(&mut pet, &mut rig, 600, (0, 0));
+        assert_eq!(rig.current(T_BODY).unwrap().1, CASUAL.idle);
     }
 }

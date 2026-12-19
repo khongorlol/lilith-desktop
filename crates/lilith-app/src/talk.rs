@@ -123,6 +123,15 @@ impl Talk {
         true
     }
 
+    /// One game line by id, outside the graph (dialogue.js sayId: app-awareness lines have no node).
+    pub fn say_id(&mut self, id: i64) -> bool {
+        let Some(l) = self.lines.by_id.get(&id) else { return false };
+        let (text, sound) = (resolve(&l.text, &self.vars()), l.sound_id.clone());
+        self.show_default(&text);
+        if let Some(v) = self.lines.voice(&sound, &self.voice) { self.audio.play(&v, true); }
+        true
+    }
+
     /// The game's hello clip (sfx/LillthSayHello_N.wav), in her voice language.
     pub fn hello_clip(&mut self) {
         let n: &[u32] = if self.voice == "cn" { &[1, 2, 4, 5, 7, 10, 12] } else { &[8, 9, 11, 13] };

@@ -229,7 +229,7 @@ impl Gfx {
     }
 
     /// Clear to transparent and draw her. cam: (units per px, centre x, centre y) from Rig::camera.
-    pub fn draw(&mut self, rs: &[SkeletonCombinedRenderable], cam: (f64, f64, f64), flip_x: bool) -> Result<()> {
+    pub fn draw(&mut self, rs: &[SkeletonCombinedRenderable], cam: (f64, f64, f64), flip_x: bool, alpha: f32) -> Result<()> {
         let (w, h) = self.size;
         let nv: usize = rs.iter().map(|r| r.vertices.len()).sum();
         let ni: usize = rs.iter().map(|r| r.indices.len()).sum();
@@ -242,7 +242,8 @@ impl Gfx {
             let vdst = std::slice::from_raw_parts_mut(m.pData as *mut Vertex, nv);
             let mut k = 0;
             for r in rs { for i in 0..r.vertices.len() {
-                vdst[k] = Vertex { pos: r.vertices[i], uv: r.uvs[i], light: r.colors[i], dark: r.dark_colors[i] };
+                let (l, d) = (r.colors[i], r.dark_colors[i]);   // premultiplied: a fade scales every channel
+                vdst[k] = Vertex { pos: r.vertices[i], uv: r.uvs[i], light: l.map(|c| c * alpha), dark: [d[0] * alpha, d[1] * alpha, d[2] * alpha, d[3]] };
                 k += 1;
             } }
             ctx.Unmap(&self.vbuf, 0);
