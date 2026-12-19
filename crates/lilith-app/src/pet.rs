@@ -31,7 +31,7 @@ impl View {
     }
 }
 
-pub enum Input { Down(i32, i32), Up, Outfit(&'static str) }
+pub enum Input { Down(i32, i32), Up, Outfit(&'static str), Sys(&'static str) }
 
 /// What the window side has to do after a tick.
 #[derive(Debug, PartialEq)]
@@ -74,14 +74,21 @@ pub struct Pet {
     pub talk: Talk,
     sulking: bool,
     period: Option<&'static str>,
+    dozing: bool,               // asleep on her feet (away an hour)
+    away_since: Option<i64>,    // ms
+    locked: bool,
+    night: lilith_life::mood::Night,
+    pending: Vec<(f64, Later)>, // pet.js setTimeouts
 }
+
+enum Later { Comeback(i64), AfternoonNap(i64) }
 
 impl Pet {
     pub fn new(seed: u64, talk: Talk) -> Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![] }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -236,6 +243,7 @@ impl Pet {
                 if self.dragging { self.dragging = false; self.falling = true; return; }   // keeps the falling loop until landed()
                 if d.patted { return; }
                 if d.head > 0.0 { self.down = Some(d); self.start_pat(rig); self.down = None; self.stop_pat(rig); return; }   // a click on her head: one pat
+                if self.dozing { let a = self.away_since.map_or(0, |a| Clock::now().ms - a); self.back(rig, a.max(0)); return; }
                 if self.sulking { let head = d.head > 0.0 || ((d.y - v.y) as f64) < v.h * 0.35; self.sulk_click(rig, head); return; }
                 let area = self.hit_area(rig, v, d.x, d.y);
                 let dbl = self.t - self.last_click < 0.38;
@@ -258,6 +266,7 @@ impl Pet {
                 self.say(rig, "TouchBody");
             }
             Input::Outfit(name) => { let o = rig::outfit(name); self.change_outfit(rig, o); }
+            Input::Sys(ev) => self.sys_event(rig, ev),
         }
     }
 
@@ -297,6 +306,7 @@ impl Pet {
                 self.stop_pat(rig);
                 if self.change_to.is_some() { self.finish_change(rig, true); }   // dragged mid-change: just swap the skin
                 if self.sulking { self.end_sulk(rig, false); }
+                self.dozing = false;
                 self.talk.mood.drag(false, Clock::now().ms);
                 self.talk.stop();
                 self.dragging = true;
@@ -328,11 +338,23 @@ impl Pet {
             }
         }
 
+        let due: Vec<Later> = { let t = self.t; let (d, keep): (Vec<_>, Vec<_>) = self.pending.drain(..).partition(|(at, _)| *at <= t); self.pending = keep; d.into_iter().map(|x| x.1).collect() };
+        for l in due {
+            match l {
+                Later::Comeback(ms) => self.comeback(rig, ms),
+                Later::AfternoonNap(ms) => {
+                    let h = Clock::now().hour;
+                    if !((12..17).contains(&h) && self.talk.say_line(Filter::Ids(&[1000228]))) { self.comeback(rig, ms); }   // "Lilith's just having an afternoon nap!"
+                }
+            }
+        }
+        let sounds: Vec<String> = std::mem::take(&mut *rig.sounds.borrow_mut());
+        for k in sounds { self.talk.sfx(&k); }
         let said = self.talk.tick(dt);
         self.apply(rig, said);
         if self.sulking && Clock::now().ms > self.talk.mood.sulk_until { self.end_sulk(rig, false); }
         self.look(rig, v, dt);
-        if !self.busy && !self.dragging && !self.falling && self.down.is_none() && !self.sulking && !self.talk.chain_on() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
+        if !self.busy && !self.dragging && !self.falling && self.down.is_none() && !self.sulking && !self.dozing && !self.talk.chain_on() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
         act
     }
 
@@ -363,6 +385,98 @@ impl Pet {
         let trig = if p == "night" { Some(if hour < 5 { "TimeLateNight" } else { "TimeNight" }) } else { None };
         let s = trig.and_then(|t| self.talk.fire(t, None, false));
         if !self.apply(rig, s) { if let Some(re) = period_re(p) { self.talk.say_line(Filter::En(re)); } }
+    }
+
+    /// alive.js onSys: system idle seconds every ~15 s. She notices you leave and come back, dozes after an hour away,
+    /// and nags you to bed after midnight.
+    pub fn sys_idle(&mut self, rig: &mut Rig, idle_s: f64) {
+        let c = Clock::now();
+        match self.night.check(idle_s, c.ms, c.hour) {
+            Some(lilith_life::mood::NightEv::Reset) => if self.sulking { self.end_sulk(rig, false); },
+            Some(lilith_life::mood::NightEv::Nag(n)) if !self.dragging => self.nag(rig, n),
+            _ => {}
+        }
+        if idle_s >= 600.0 && self.away_since.is_none() { self.away_since = Some(c.ms - (idle_s * 1000.0) as i64); }
+        if let Some(a) = self.away_since {
+            if !self.dozing && c.ms - a >= 3_600_000 { self.doze(rig); }
+            if !self.locked && idle_s < 20.0 { self.back(rig, c.ms - a); }
+        }
+    }
+
+    /// Lock / unlock / suspend / resume.
+    pub fn sys_event(&mut self, rig: &mut Rig, ev: &str) {
+        let now = Clock::now().ms;
+        match ev {
+            "lock" | "suspend" => { self.locked = true; self.away_since.get_or_insert(now); }
+            "unlock" | "resume" => { self.locked = false; if let Some(a) = self.away_since { self.back(rig, now - a); } }
+            _ => {}
+        }
+    }
+
+    fn doze(&mut self, rig: &mut Rig) {
+        if self.dragging || self.sulking || self.dozing { return; }
+        self.dozing = true;
+        // shortcut: in pajamas she goes to bed (life.js goSleep) once sleeping frames exist (Phase 4); until then she dozes standing too
+        self.busy = true;
+        self.then = None;
+        rig.ctl.animation_state.set_empty_animation(T_FACE, 0.2);
+        let a = if std::ptr::eq(rig.outfit, &CASUAL) { "stand_casual_drowsy" } else { "stand_pajamas_drowsy_slump" };
+        if rig.has(a) { let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, a, true); }
+    }
+
+    fn back(&mut self, rig: &mut Rig, ms: i64) {
+        self.away_since = None;
+        if self.dozing {
+            self.dozing = false;
+            let a = if std::ptr::eq(rig.outfit, &CASUAL) { "stand_casual_perk_yawn" } else { "stand_pajamas_yawn" };
+            self.play(rig, a);
+            self.pending.push((self.t + 1.5, Later::AfternoonNap(ms)));
+            return;
+        }
+        if ms < 600_000 || self.dragging || self.busy || self.sulking { return; }
+        self.look_at_you(1.2);
+        self.pending.push((self.t + 0.8, Later::Comeback(ms)));
+    }
+
+    /// The game's comeback lines by how long you were gone (alive.js comeback).
+    fn comeback(&mut self, rig: &mut Rig, ms: i64) {
+        let mut ids = vec![820010, 820011, 820012];
+        if ms >= 3_600_000 { ids.push(820014); }
+        if ms >= 12 * 3_600_000 { ids.push(820013); }
+        let s = self.talk.fire_ids(&ids);
+        if !self.apply(rig, s) { let s = self.talk.fire("Greet", None, false); self.apply(rig, s); }
+    }
+
+    /// alive.js nag: still up after midnight. 1 a yawn, 2 tense, 3 a pout, 4 her back to you until you go to bed.
+    fn nag(&mut self, rig: &mut Rig, n: u32) {
+        let paj = std::ptr::eq(rig.outfit, &PAJAMAS);
+        let act = |p: &mut Self, rig: &mut Rig, a: &str| if !p.busy && !p.sulking && rig.has(a) { p.play(rig, a); };
+        match n {
+            1 => {
+                act(self, rig, if paj { "stand_pajamas_yawn" } else { "stand_casual_yawn" });
+                let s = self.talk.fire("TimeLateNight", None, true).or_else(|| self.talk.fire("Overtime", None, true));
+                self.apply(rig, s);
+            }
+            2 => {
+                act(self, rig, if paj { "stand_pajamas_tsundere" } else { "stand_casual_tense" });
+                let s = self.talk.fire("Overtime", None, true);
+                if !self.apply(rig, s) { let t = self.talk.tr("mood.hmph"); self.talk.show(&t, 3000.0); }
+            }
+            3 => {
+                self.talk.mood.add(-5.0, Clock::now().ms);
+                act(self, rig, if paj { "stand_pajamas_tsundere" } else { "stand_casual_pout" });
+                if rig.face_free() { let _ = rig.ctl.animation_state.set_animation_by_name(T_FACE, "emoji_wronged_1", false); }
+                let s = self.talk.fire("Overtime", None, true);
+                self.apply(rig, s);
+            }
+            _ => {
+                self.talk.mood.add(-5.0, Clock::now().ms);
+                // shortcut: in pajamas 1.0.3 goes to bed without you (sleep frames, Phase 4); here she turns her back like in casual
+                self.sulk(rig, 5 * 3_600_000, false);
+                let t = self.talk.tr("night.turn");
+                self.talk.show(&t, 6000.0);
+            }
+        }
     }
 
     /// alive.js sulk: her back to you (casual) or a pout (pajamas) for ms; three pats make up.

@@ -103,6 +103,15 @@ impl Talk {
         said
     }
 
+    /// One of these nodes if any is sayable now (alive.js comeback lines), else None.
+    pub fn fire_ids(&mut self, ids: &[i64]) -> Option<Said> {
+        if self.chain.is_some() || self.audio.speaking() { return None; }
+        let graph = self.graph.as_ref()?;
+        let x = Ctx { lines: &self.lines, clock: Clock::now(), adult: self.adult, song: self.song.is_some() };
+        let p = graph.fire_ids(ids, &mut self.mem, &x, &mut self.rng)?;
+        Some(self.run(p))
+    }
+
     /// life.js sayLine(filter): a voiced line in her bubble. false when nothing fits or she's mid-sentence.
     pub fn say_line(&mut self, filter: Filter) -> bool {
         if self.chain.is_some() || self.audio.speaking() || self.lines.is_empty() { return false; }

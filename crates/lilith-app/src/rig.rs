@@ -176,6 +176,9 @@ pub struct Rig {
     arm_start: HashMap<String, Vec<String>>,
     probe: *mut spSkeleton,
     starts: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,   // track entries started during the last state update
+    /// Sound effects to play: the rig's audio events, or a clip for an animation that has none (life.js initVoices).
+    pub sounds: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    with_audio: HashSet<String>,
     /// While Some: rub_head on this entry loops PAT_START..PAT_END.
     pub pat: Option<usize>,
     /// Head turn toward the cursor, -1..1 each (applied on face_front after the animation).
@@ -209,16 +212,27 @@ impl Rig {
         let mut ctl = ctl;
         let starts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let q = starts.clone();
+        let sounds = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let snd = sounds.clone();
         // Start also fires inside set_animation, and an entry replaced before the next update is disposed: drop it from the queue
         ctl.animation_state.set_listener(move |_, ev| match ev {
             AnimationEvent::Start { track_entry } => q.borrow_mut().push(track_entry.c_ptr() as usize),
             AnimationEvent::Dispose { track_entry } => q.borrow_mut().retain(|&e| e != track_entry.c_ptr() as usize),
+            AnimationEvent::Event { track_entry, event, .. } => unsafe {
+                let d = (*event.c_ptr()).data;
+                if track_entry.track_index() == T_BODY && !d.is_null() && !(*d).audioPath.is_null() {
+                    let p = CStr::from_ptr((*d).audioPath).to_string_lossy();
+                    let k = p.rsplit('/').next().unwrap_or("").trim_end_matches(".mp3").trim_end_matches(".MP3").to_owned();
+                    let k = EVT_CLIP.iter().find(|(c, _)| *c == k).map_or(k, |(_, e)| (*e).to_owned());
+                    if !k.is_empty() { snd.borrow_mut().push(k); }
+                }
+            },
             _ => {}
         });
-        let (own_eyes, arm_slots, lend) = unsafe { rig_tables(data.c_ptr()) };
+        let (own_eyes, arm_slots, lend, with_audio) = unsafe { rig_tables(data.c_ptr()) };
         let probe = unsafe { spSkeleton_create(data.c_ptr()) };
         let mut rig = Rig { ctl, pages, paths, k, _atlas: atlas, data, outfit: &CASUAL, bedding: false, worn: None, lend, own_eyes, arm_slots,
-            arm_start: HashMap::new(), probe, starts, pat: None, look: (0.0, 0.0), looked: None };
+            arm_start: HashMap::new(), probe, starts, sounds, with_audio, pat: None, look: (0.0, 0.0), looked: None };
         rig.apply_outfit(&CASUAL);
         rig.idle();
         rig.load_pages(&rig.pages_for(&CASUAL))?;
@@ -344,6 +358,10 @@ impl Rig {
             (*e).mixDrawOrderThreshold = 0.5;
             if (*e).trackIndex as usize != T_BODY || (*e).animation.is_null() { return; }
             let name = CStr::from_ptr((*(*e).animation).name).to_string_lossy().into_owned();
+            if !self.with_audio.contains(&name) && !name.ends_with("_greet") {
+                let clip = ANIM_CLIP.iter().find(|(a, _)| *a == name).map_or(name.as_str(), |(_, c)| c);
+                self.sounds.borrow_mut().push(clip.to_owned());   // the caller skips names without a file
+            }
             if self.own_eyes.contains(&name) && self.current(T_FACE).is_some_and(|(_, f)| f != BLINK) {
                 self.ctl.animation_state.set_empty_animation(T_FACE, 0.1);
             }
@@ -399,10 +417,11 @@ impl Drop for Rig {
 }
 
 /// From the rig data: poses that draw their own eyes, the arm/hand slots, and the arm skin lent to the pajamas.
-unsafe fn rig_tables(d: *mut spSkeletonData) -> (HashSet<String>, Vec<usize>, Skin) {
+unsafe fn rig_tables(d: *mut spSkeletonData) -> (HashSet<String>, Vec<usize>, Skin, HashSet<String>) {
     let slot_name = |i: usize| unsafe { CStr::from_ptr((**(*d).slots.add(i)).name).to_string_lossy().into_owned() };
     let eye = |n: &str| n.starts_with("Leye_") || n.starts_with("Reye_") || n.contains("eyelid");
     let mut own = HashSet::new();
+    let mut audio = HashSet::new();
     for a in 0..(*d).animationsCount as usize {
         let an = *(*d).animations.add(a);
         let name = CStr::from_ptr((*an).name).to_string_lossy().into_owned();
@@ -412,6 +431,13 @@ unsafe fn rig_tables(d: *mut spSkeletonData) -> (HashSet<String>, Vec<usize>, Sk
             let t = *(*tl).items.add(i);
             (*t).type_0 == SP_TIMELINE_ATTACHMENT && eye(&slot_name((*t.cast::<spAttachmentTimeline>()).slotIndex as usize))
         });
+        let sounds = (0..(*tl).size as usize).any(|i| {
+            let t = *(*tl).items.add(i);
+            if (*t).type_0 != SP_TIMELINE_EVENT { return false; }
+            let et = t.cast::<spEventTimeline>();
+            (0..(*t).frameCount as usize).any(|k| { let ev = *(*et).events.add(k); !ev.is_null() && !(*(*ev).data).audioPath.is_null() && *(*(*ev).data).audioPath != 0 })
+        });
+        if sounds { audio.insert(name.clone()); }
         if keyed { own.insert(name); }
     }
     let arms = (0..(*d).slotsCount as usize).filter(|&i| { let n = slot_name(i).to_lowercase(); n.contains("arm") || n.contains("hand") }).collect();
@@ -426,8 +452,19 @@ unsafe fn rig_tables(d: *mut spSkeletonData) -> (HashSet<String>, Vec<usize>, Sk
             if !at.is_null() { spSkin_setAttachment(lend.c_ptr(), (*sl).index, cn.as_ptr(), at); }
         }
     }
-    (own, arms, lend)
+    (own, arms, lend, audio)
 }
+
+/// The rig's audio events use the game's Chinese clip names; the extracted clips have English names (life.js EVT_CLIP).
+const EVT_CLIP: &[(&str, &str)] = &[("2.低头偷笑", "ShyGiggle"), ("4.嘟嘴", "Pout"), ("5.还没完全醒", "HalfAwake"), ("6.假装板着脸，马上笑了", "SternSmile"),
+    ("7.假装哭腔", "FakeCry"), ("8.假装生气", "FakeAngry"), ("9.假装委屈", "FakeWronged"), ("10.撅嘴", "Pucker"), ("12.看看空空的手", "EmptyHands"),
+    ("13.懒洋洋地挥手", "LazyWave"), ("31.打哈欠，然后突然精神", "PerkYawn"), ("32.打了个小哈欠", "SmallYawn"), ("34.打哈气", "Yawn"),
+    ("35.伸懒腰", "stand_casual_stretch"), ("35.伸懒腰（睡衣版）", "stand_pajamas_stretch"), ("36.傲娇扭头", "Tsundere"), ("37.晃腿（坐窗口）", "ShakeLeg"),
+    ("38.看向左右侧（坐窗口）", "Turnhead"), ("41.四处张望", "LookAround"), ("43.歪头疑惑", "Confuse"), ("46.手点脸，思考", "Think"),
+    ("Snap(响指)", "Snap"), ("Snap(消失)", "Vanish")];
+/// Clips the rig doesn't trigger itself: played when the animation starts (life.js ANIM_CLIP).
+const ANIM_CLIP: &[(&str, &str)] = &[("stand_casual_falling", "Falling"), ("stand_pajamas_falling", "Falling"), ("stand_casual_falled", "Falled"),
+    ("stand_pajamas_falled", "Falled"), ("stand_casual_sneeze_tiny", "SneezeTiny"), ("left_casual_walkend", "WalkEnd"), ("right_casual_walkend", "WalkEnd")];
 
 fn attachment_pages(a: &rusty_spine::Attachment, out: &mut std::collections::BTreeSet<usize>) {
     use rusty_spine::c::{spAtlasRegion, spTextureRegion};

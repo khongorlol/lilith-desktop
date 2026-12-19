@@ -201,6 +201,13 @@ impl Graph {
         Some(self.run(id, m, x))
     }
 
+    /// Like fire, from a fixed set of nodes (alive.js comeback by how long you were gone).
+    pub fn fire_ids(&self, ids: &[i64], m: &mut Memory, x: &Ctx, rng: &mut crate::Rng) -> Option<Play> {
+        let list: Vec<&Node> = ids.iter().filter_map(|id| self.by_id.get(id)).filter(|n| Self::sayable(n, m, x)).collect();
+        let id = self.pick(list, m, x, rng)?;
+        Some(self.run(id, m, x))
+    }
+
     /// Mark a node played (and its memory side effects) and describe what to do. Also used for chains (next / replies).
     pub fn run(&self, id: i64, m: &mut Memory, x: &Ctx) -> Play {
         let n = &self.by_id[&id];

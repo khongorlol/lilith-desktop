@@ -156,6 +156,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if unsafe { GetMonitorInfoW(m, &mut mi) }.as_bool() { *s.work_area.lock().unwrap() = mi.rcWork; }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
+        WM_WTSSESSION_CHANGE => {
+            let ev = match wp.0 as u32 { WTS_SESSION_LOCK => Some("lock"), WTS_SESSION_UNLOCK => Some("unlock"), _ => None };
+            if let Some(ev) = ev { s.input.lock().unwrap().push(pet::Input::Sys(ev)); }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            let ev = match wp.0 as u32 { PBT_APMSUSPEND => Some("suspend"), PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => Some("resume"), _ => None };
+            if let Some(ev) = ev { s.input.lock().unwrap().push(pet::Input::Sys(ev)); }
+            LRESULT(1)
+        }
         WM_DESTROY => { s.quit.store(true, SeqCst); unsafe { PostQuitMessage(0) }; LRESULT(0) }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -166,6 +176,15 @@ fn private_mb() -> f64 {
     let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
     let ok = unsafe { GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb) };
     if ok.is_ok() { c.PrivateUsage as f64 / 1048576.0 } else { -1.0 }
+}
+
+/// System idle time (keyboard/mouse anywhere), like Electron powerMonitor.getSystemIdleTime.
+fn idle_secs() -> f64 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    if !unsafe { GetLastInputInfo(&mut li) }.as_bool() { return 0.0; }
+    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+    now.wrapping_sub(li.dwTime) as f64 / 1000.0
 }
 
 fn local_hour() -> u32 { unsafe { windows::Win32::System::SystemInformation::GetLocalTime().wHour as u32 } }
@@ -210,6 +229,7 @@ pub fn run() -> std::result::Result<(), String> {
     };
     unsafe { let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA); }
     s.hwnd.store(hwnd.0 as usize as u32, SeqCst);
+    unsafe { let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd, windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION); }
     log(&format!("start {}x{} at {},{} scale {scale}", w, h, bounds.left, bounds.top));
 
     let rs = s.clone();
@@ -290,6 +310,7 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
     pet.play(&mut rig, o.greet);
     pet.greet(&mut rig);
     let mut clock_t = Instant::now();
+    let mut sys_t = Instant::now();
     while !s.quit.load(SeqCst) {
         let now = Instant::now();
         let dt = (now - last).as_secs_f64();
@@ -302,6 +323,7 @@ fn render_loop(s: &Shared, w: u32, h: u32) -> std::result::Result<(), String> {
         let mut cur = POINT::default();
         unsafe { let _ = GetCursorPos(&mut cur); }
 
+        if sys_t.elapsed().as_secs() >= 15 { sys_t = Instant::now(); pet.sys_idle(&mut rig, idle_secs()); }
         if clock_t.elapsed().as_secs() >= 30 { clock_t = Instant::now(); pet.check_clock(&mut rig, local_hour()); pet.check_period(&mut rig, local_hour()); pet.pillow_expired(&mut rig); }
         let inputs: Vec<pet::Input> = std::mem::take(&mut *s.input.lock().unwrap());
         for ev in inputs {
