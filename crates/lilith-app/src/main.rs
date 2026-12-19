@@ -1,0 +1,29 @@
+//! Lilith 2.0 (Rust). Phase 1: transparent click-through window, Spine render, smooth drag, time-based fall.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+mod motion;
+mod pet;
+mod rig;
+#[cfg(windows)]
+mod gfx;
+#[cfg(windows)]
+mod win;
+
+fn main() {
+    #[cfg(windows)]
+    if let Err(e) = win::run() {
+        win::fatal(&e);
+        std::process::exit(1);
+    }
+    #[cfg(not(windows))]
+    eprintln!("lilith-rs runs on Windows; the platform-independent parts are tested with `cargo test`.");
+}
+
+pub fn log_line(line: &str) {
+    #[cfg(windows)]
+    win::log_line(line);
+    #[cfg(not(windows))]
+    eprintln!("{line}");
+}

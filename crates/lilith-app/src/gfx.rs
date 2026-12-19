@@ -1,0 +1,279 @@
+//! Direct3D 11 + DirectComposition: a premultiplied-alpha flip swap chain on a WS_EX_NOREDIRECTIONBITMAP window,
+//! so she composites with true per-pixel transparency and no GDI redirection surface. One draw per Spine batch.
+use rusty_spine::{controller::SkeletonCombinedRenderable, BlendMode};
+use windows::core::{s, Interface, Result, PCSTR};
+use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+
+const HLSL: &str = r#"
+cbuffer Cam : register(b0) { float4 xf; float4 uvs; };   // x' = (x - xf.x) * xf.z, y' = (y - xf.y) * xf.w; uv * uvs.xy (padded BC pages)
+struct VI { float2 pos : POSITION; float2 uv : TEXCOORD0; float4 light : COLOR0; float4 dark : COLOR1; };
+struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 light : COLOR0; float4 dark : COLOR1; };
+VO vs(VI i) { VO o; o.pos = float4((i.pos.x - xf.x) * xf.z, (i.pos.y - xf.y) * xf.w, 0, 1); o.uv = i.uv * uvs.xy; o.light = i.light; o.dark = i.dark; return o; }
+Texture2D tex : register(t0); SamplerState smp : register(s0);
+float4 ps(VO i) : SV_TARGET {
+  float4 t = tex.Sample(smp, i.uv);   // premultiplied
+  float a = t.a * i.light.a;
+  float3 rgb = ((t.a - 1.0) * i.dark.a + 1.0 - t.rgb) * i.dark.rgb + t.rgb * i.light.rgb;   // Spine two-colour tint, PMA
+  return float4(rgb, a);   // light/dark arrive premultiplied (CombinedDrawer, pma)
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Vertex { pos: [f32; 2], uv: [f32; 2], light: [f32; 4], dark: [f32; 4] }
+
+pub struct Gfx {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    swap: IDXGISwapChain1,
+    rtv: Option<ID3D11RenderTargetView>,
+    _dcomp: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    layout: ID3D11InputLayout,
+    cbuf: ID3D11Buffer,
+    vbuf: ID3D11Buffer,
+    ibuf: ID3D11Buffer,
+    vcap: usize,
+    icap: usize,
+    blends: [ID3D11BlendState; 4],
+    sampler: ID3D11SamplerState,
+    raster: ID3D11RasterizerState,
+    textures: Vec<Option<(ID3D11ShaderResourceView, [f32; 2])>>,
+    pub size: (u32, u32),
+}
+
+fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+    let mut code = None;
+    let mut err = None;
+    let r = unsafe { D3DCompile(HLSL.as_ptr() as _, HLSL.len(), None, None, None, entry, target, 0, 0, &mut code, Some(&mut err)) };
+    if let Err(e) = r {
+        if let Some(err) = err {
+            let msg = unsafe { std::slice::from_raw_parts(err.GetBufferPointer() as *const u8, err.GetBufferSize()) };
+            eprintln!("shader: {}", String::from_utf8_lossy(msg));
+        }
+        return Err(e);
+    }
+    Ok(code.unwrap())
+}
+fn blob(b: &ID3DBlob) -> &[u8] { unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) } }
+
+fn blend(device: &ID3D11Device, src: D3D11_BLEND, dst: D3D11_BLEND) -> Result<ID3D11BlendState> {
+    let mut d = D3D11_BLEND_DESC::default();
+    d.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(), SrcBlend: src, DestBlend: dst, BlendOp: D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D11_BLEND_ONE, DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA, BlendOpAlpha: D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+    };
+    let mut s = None;
+    unsafe { device.CreateBlendState(&d, Some(&mut s))? };
+    Ok(s.unwrap())
+}
+
+fn buffer(device: &ID3D11Device, bytes: usize, bind: D3D11_BIND_FLAG) -> Result<ID3D11Buffer> {
+    let d = D3D11_BUFFER_DESC { ByteWidth: bytes as u32, Usage: D3D11_USAGE_DYNAMIC, BindFlags: bind.0 as u32, CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, ..Default::default() };
+    let mut b = None;
+    unsafe { device.CreateBuffer(&d, None, Some(&mut b))? };
+    Ok(b.unwrap())
+}
+
+fn monitor_adapter(factory: &IDXGIFactory2, hwnd: HWND) -> Option<IDXGIAdapter> {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    for i in 0.. {
+        let a = unsafe { factory.EnumAdapters(i) }.ok()?;
+        for j in 0.. {
+            let Ok(o) = (unsafe { a.EnumOutputs(j) }) else { break };
+            if unsafe { o.GetDesc() }.is_ok_and(|d| d.Monitor == mon) { return Some(a); }
+        }
+    }
+    None
+}
+
+impl Gfx {
+    pub fn new(hwnd: HWND, w: u32, h: u32) -> Result<Gfx> {
+        let mut device = None;
+        let mut ctx = None;
+        let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))? };
+        // Render on the GPU that drives her monitor: no cross-adapter copy every frame, and textures stay in that GPU's memory.
+        let adapter = monitor_adapter(&factory, hwnd);
+        let driver = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
+        if let Some(a) = &adapter {
+            let d = unsafe { a.GetDesc()? };
+            let n = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            crate::win::log_line(&format!("adapter {} ({} MB dedicated)", String::from_utf16_lossy(&d.Description[..n]), d.DedicatedVideoMemory / 1048576));
+        }
+        unsafe {
+            D3D11CreateDevice(adapter.as_ref(), driver, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0]),
+                D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))?;
+        }
+        let (device, ctx) = (device.unwrap(), ctx.unwrap());
+        let dxgi: IDXGIDevice = device.cast()?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w, Height: h, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, Scaling: DXGI_SCALING_STRETCH, ..Default::default()
+        };
+        let swap = unsafe { factory.CreateSwapChainForComposition(&device, &desc, None)? };
+        let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi)? };
+        let target = unsafe { dcomp.CreateTargetForHwnd(hwnd, true)? };
+        let visual = unsafe { dcomp.CreateVisual()? };
+        unsafe { visual.SetContent(&swap)?; target.SetRoot(&visual)?; dcomp.Commit()?; }
+
+        let vsb = compile(s!("vs"), s!("vs_4_0"))?;
+        let psb = compile(s!("ps"), s!("ps_4_0"))?;
+        let (mut vs, mut ps, mut layout) = (None, None, None);
+        let el = |name: PCSTR, idx: u32, fmt: DXGI_FORMAT, off: u32| D3D11_INPUT_ELEMENT_DESC { SemanticName: name, SemanticIndex: idx, Format: fmt, InputSlot: 0, AlignedByteOffset: off, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, InstanceDataStepRate: 0 };
+        let elems = [el(s!("POSITION"), 0, DXGI_FORMAT_R32G32_FLOAT, 0), el(s!("TEXCOORD"), 0, DXGI_FORMAT_R32G32_FLOAT, 8),
+            el(s!("COLOR"), 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 16), el(s!("COLOR"), 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 32)];
+        unsafe {
+            device.CreateVertexShader(blob(&vsb), None, Some(&mut vs))?;
+            device.CreatePixelShader(blob(&psb), None, Some(&mut ps))?;
+            device.CreateInputLayout(&elems, blob(&vsb), Some(&mut layout))?;
+        }
+        let cbuf = buffer(&device, 32, D3D11_BIND_CONSTANT_BUFFER)?;
+        let (vcap, icap) = (64 * 1024, 128 * 1024);
+        let vbuf = buffer(&device, vcap * std::mem::size_of::<Vertex>(), D3D11_BIND_VERTEX_BUFFER)?;
+        let ibuf = buffer(&device, icap * 2, D3D11_BIND_INDEX_BUFFER)?;
+        let blends = [
+            blend(&device, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA)?,        // normal (PMA)
+            blend(&device, D3D11_BLEND_ONE, D3D11_BLEND_ONE)?,                  // additive
+            blend(&device, D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA)?, // multiply
+            blend(&device, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_COLOR)?,        // screen
+        ];
+        let sd = D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() };
+        let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ..Default::default() };
+        let (mut sampler, mut raster) = (None, None);
+        unsafe { device.CreateSamplerState(&sd, Some(&mut sampler))?; device.CreateRasterizerState(&rd, Some(&mut raster))?; }
+        let mut g = Gfx { device, ctx, swap, rtv: None, _dcomp: dcomp, _target: target, _visual: visual, vs: vs.unwrap(), ps: ps.unwrap(), layout: layout.unwrap(),
+            cbuf, vbuf, ibuf, vcap, icap, blends, sampler: sampler.unwrap(), raster: raster.unwrap(), textures: vec![], size: (w, h) };
+        g.make_rtv()?;
+        Ok(g)
+    }
+
+    fn make_rtv(&mut self) -> Result<()> {
+        let back: ID3D11Texture2D = unsafe { self.swap.GetBuffer(0)? };
+        let mut rtv = None;
+        unsafe { self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))? };
+        self.rtv = rtv;
+        Ok(())
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) -> Result<()> {
+        if (w, h) == self.size || w == 0 || h == 0 { return Ok(()); }
+        self.rtv = None;
+        unsafe { self.ctx.ClearState(); self.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?; }
+        self.size = (w, h);
+        self.make_rtv()
+    }
+
+    /// Upload premultiplied RGBA (converted to BGRA in place) with a full mip chain generated on the GPU.
+    pub fn set_texture(&mut self, slot: usize, w: u32, h: u32, rgba: &mut [u8]) -> Result<()> {
+        for p in rgba.chunks_exact_mut(4) { p.swap(0, 2); }
+        let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 0, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32, CPUAccessFlags: 0, MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32 };
+        let mut tex = None;
+        let mut srv = None;
+        unsafe {
+            self.device.CreateTexture2D(&d, None, Some(&mut tex))?;
+            let tex = tex.unwrap();
+            self.ctx.UpdateSubresource(&tex, 0, None, rgba.as_ptr() as _, w * 4, 0);
+            self.device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+            self.ctx.GenerateMips(srv.as_ref().unwrap());
+        }
+        if self.textures.len() <= slot { self.textures.resize(slot + 1, None); }
+        self.textures[slot] = srv.map(|v| (v, [1.0, 1.0]));
+        Ok(())
+    }
+
+    /// Upload a BC3 mip chain (immutable, no CPU copy kept).
+    pub fn set_texture_bc3(&mut self, slot: usize, p: &crate::rig::Bc3Page) -> Result<()> {
+        let d = D3D11_TEXTURE2D_DESC { Width: p.w, Height: p.h, MipLevels: p.levels.len() as u32, ArraySize: 1, Format: DXGI_FORMAT_BC3_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, CPUAccessFlags: 0, MiscFlags: 0 };
+        let init: Vec<D3D11_SUBRESOURCE_DATA> = p.levels.iter().enumerate().map(|(l, data)| {
+            let w = (p.w >> l).max(1);
+            D3D11_SUBRESOURCE_DATA { pSysMem: data.as_ptr() as _, SysMemPitch: w.div_ceil(4) * 16, SysMemSlicePitch: 0 }
+        }).collect();
+        let (mut tex, mut srv) = (None, None);
+        unsafe {
+            self.device.CreateTexture2D(&d, Some(init.as_ptr()), Some(&mut tex))?;
+            self.device.CreateShaderResourceView(tex.as_ref().unwrap(), None, Some(&mut srv))?;
+        }
+        if self.textures.len() <= slot { self.textures.resize(slot + 1, None); }
+        self.textures[slot] = srv.map(|v| (v, p.uv_scale));
+        Ok(())
+    }
+
+    /// Clear to transparent and draw her. cam: (units per px, centre x, centre y) from Rig::camera.
+    pub fn draw(&mut self, rs: &[SkeletonCombinedRenderable], cam: (f64, f64, f64), flip_x: bool) -> Result<()> {
+        let (w, h) = self.size;
+        let nv: usize = rs.iter().map(|r| r.vertices.len()).sum();
+        let ni: usize = rs.iter().map(|r| r.indices.len()).sum();
+        if nv > self.vcap { self.vcap = nv.next_power_of_two(); self.vbuf = buffer(&self.device, self.vcap * std::mem::size_of::<Vertex>(), D3D11_BIND_VERTEX_BUFFER)?; }
+        if ni > self.icap { self.icap = ni.next_power_of_two(); self.ibuf = buffer(&self.device, self.icap * 2, D3D11_BIND_INDEX_BUFFER)?; }
+        unsafe {
+            let ctx = &self.ctx;
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&self.vbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
+            let vdst = std::slice::from_raw_parts_mut(m.pData as *mut Vertex, nv);
+            let mut k = 0;
+            for r in rs { for i in 0..r.vertices.len() {
+                vdst[k] = Vertex { pos: r.vertices[i], uv: r.uvs[i], light: r.colors[i], dark: r.dark_colors[i] };
+                k += 1;
+            } }
+            ctx.Unmap(&self.vbuf, 0);
+            ctx.Map(&self.ibuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
+            std::ptr::copy_nonoverlapping(rs.iter().flat_map(|r| r.indices.iter().copied()).collect::<Vec<u16>>().as_ptr(), m.pData as *mut u16, ni);
+            ctx.Unmap(&self.ibuf, 0);
+            let (zoom, cx, cy) = cam;
+            let sx = 2.0 / (zoom * w as f64) * if flip_x { -1.0 } else { 1.0 };
+            let xf = [cx as f32 * if flip_x { -1.0 } else { 1.0 }, cy as f32, sx as f32, (2.0 / (zoom * h as f64)) as f32];
+
+            ctx.OMSetRenderTargets(Some(&[self.rtv.clone()]), None);
+            ctx.ClearRenderTargetView(self.rtv.as_ref().unwrap(), &[0.0; 4]);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() }]));
+            ctx.RSSetState(&self.raster);
+            ctx.IASetInputLayout(&self.layout);
+            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            let stride = std::mem::size_of::<Vertex>() as u32;
+            ctx.IASetVertexBuffers(0, 1, Some(&Some(self.vbuf.clone())), Some(&stride), Some(&0));
+            ctx.IASetIndexBuffer(&self.ibuf, DXGI_FORMAT_R16_UINT, 0);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            let (mut vbase, mut ibase) = (0i32, 0u32);
+            let mut cur_uvs = [0f32; 2];
+            for r in rs {
+                let tex = r.attachment_renderer_object.and_then(|o| self.textures.get(*(o as *const usize))).and_then(Option::as_ref);
+                if let Some((t, uvs)) = tex {
+                    if *uvs != cur_uvs {
+                        cur_uvs = *uvs;
+                        ctx.Map(&self.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
+                        std::ptr::copy_nonoverlapping([xf[0], xf[1], xf[2], xf[3], uvs[0], uvs[1], 0.0, 0.0].as_ptr(), m.pData as *mut f32, 8);
+                        ctx.Unmap(&self.cbuf, 0);
+                    }
+                    let b = match r.blend_mode { BlendMode::Normal => 0, BlendMode::Additive => 1, BlendMode::Multiply => 2, BlendMode::Screen => 3 };
+                    ctx.OMSetBlendState(&self.blends[b], None, 0xffff_ffff);
+                    ctx.PSSetShaderResources(0, Some(&[Some(t.clone())]));
+                    ctx.DrawIndexed(r.indices.len() as u32, ibase, vbase);
+                }
+                vbase += r.vertices.len() as i32;
+                ibase += r.indices.len() as u32;
+            }
+        }
+        Ok(())
+    }
+
+    /// Present on vsync (blocks until the next vblank).
+    pub fn present(&self) -> Result<()> { unsafe { self.swap.Present(1, DXGI_PRESENT(0)).ok() } }
+}

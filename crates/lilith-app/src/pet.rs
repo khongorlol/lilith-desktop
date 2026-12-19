@@ -1,0 +1,352 @@
+//! pet.js behaviour on top of the rig: idle actions, clicks and hit areas, head pats, looking at you, outfit changes
+//! (tray and clock clothes) and the falling/landing poses. Life behaviours (life.js) replace `next_behavior` in Phase 3.
+use crate::rig::{self, Outfit, Rig, CASUAL, PAJAMAS, T_BODY, T_FACE};
+
+/// Where the window and camera are this frame, to map screen pixels <-> skeleton world units.
+#[derive(Clone, Copy)]
+pub struct View { pub x: i32, pub y: i32, pub w: f64, pub h: f64, pub zoom: f64, pub cx: f64, pub cy: f64, pub dpi: f64 }
+impl View {
+    /// World point -> screen pixel (pet.js X()/Y()).
+    pub fn to_screen(&self, (wx, wy): (f64, f64)) -> (f64, f64) {
+        (self.x as f64 + self.w / 2.0 + (wx - self.cx) / self.zoom, self.y as f64 + self.h / 2.0 - (wy - self.cy) / self.zoom)
+    }
+}
+
+pub enum Input { Down(i32, i32), Up, Outfit(&'static str) }
+
+/// What the window side has to do after a tick.
+#[derive(Debug, PartialEq)]
+pub enum Act { None, StartDrag { grab: (i32, i32) } }
+
+enum Then { Idle, Changed }
+
+struct Down { x: i32, y: i32, head: f64, patted: bool, grab: (i32, i32) }
+
+const PILLOW_S: f64 = 30.0 * 60.0;
+const LOOK_S: f64 = 6.0;
+const NO_LOOK: &[&str] = &["turnhead", "look_around", "screen_peek", "_walk", "peek", "hide", "sleep_", "lie_", "falling", "falled", "_snap",
+    "to_sofa", "get_off", "sit_down", "music", "_back", "stand_up"];
+const NO_LOOK_PREFIX: &[&str] = &["left_", "right_", "show_"];
+
+pub struct Pet {
+    busy: bool,
+    then: Option<(usize, Then)>,
+    idle_timer: f64,
+    down: Option<Down>,
+    pub dragging: bool,
+    falling: bool,
+    patting: bool,
+    t: f64,                   // seconds since start (pet.js performance.now)
+    last_click: f64,
+    look: (f64, f64),         // eased head turn
+    look_from: f64,
+    look_until: f64,
+    next_glance: f64,
+    cursor: (i32, i32),
+    cursor_at: f64,
+    pillow_until: f64,
+    change_to: Option<&'static Outfit>,
+    change_at: f64,
+    worn_by_clock: Option<&'static str>,
+    pub day_cycle: bool,
+    pub clock_clothes: bool,
+    pub adult: bool,          // the teasing hit areas never for minors (profile age < 18)
+    rng: u64,
+}
+
+impl Pet {
+    pub fn new(seed: u64) -> Pet {
+        Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
+            look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
+            change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1 }
+    }
+
+    fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
+        self.rng ^= self.rng >> 12; self.rng ^= self.rng << 25; self.rng ^= self.rng >> 27;
+        (self.rng.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn pick<'a>(&mut self, a: &[&'a str]) -> &'a str { a[(self.rand() * a.len() as f64) as usize % a.len()] }
+
+    pub fn idle(&mut self, rig: &mut Rig) {
+        self.busy = false;
+        self.then = None;
+        rig.idle();
+        self.idle_timer = 20.0 + self.rand() * 25.0;
+    }
+
+    pub fn play(&mut self, rig: &mut Rig, anim: &str) {
+        if let Some(e) = rig.play(anim, false) { self.busy = true; self.then = Some((e, Then::Idle)); }
+    }
+
+    /// Pajamas while it's 21:00-08:00 (life.js clockOutfit).
+    pub fn clock_outfit(hour: u32) -> &'static Outfit { if !(8..21).contains(&hour) { &PAJAMAS } else { &CASUAL } }
+
+    /// life.js followClockOutfit: only when the 08:00 / 21:00 boundary is crossed (or at start), so a tray pick holds.
+    pub fn check_clock(&mut self, rig: &mut Rig, hour: u32) {
+        if !self.day_cycle || !self.clock_clothes || self.dragging { return; }
+        let want = Self::clock_outfit(hour);
+        if self.worn_by_clock == Some(want.name) { return; }
+        let first = self.worn_by_clock.is_none();
+        self.worn_by_clock = Some(want.name);
+        if std::ptr::eq(want, rig.outfit) { return; }
+        if first { rig.apply_outfit(want); self.idle(rig); } else { self.change_outfit(rig, want); }
+    }
+
+    /// pet.js changeOutfit: she snaps her fingers, vanishes and comes back in the other clothes. The last pick wins.
+    pub fn change_outfit(&mut self, rig: &mut Rig, o: &'static Outfit) {
+        if self.change_to.is_some() { self.change_to = Some(o); return; }
+        if std::ptr::eq(o, rig.outfit) { return; }
+        self.change_to = Some(o);
+        self.busy = true;
+        self.then = None;
+        rig.ctl.animation_state.set_empty_animation(T_FACE, 0.2);
+        let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, rig.outfit.idle, true);
+        // shortcut: no "I'm off to go change~" line yet (Phase 3 dialogue), so no 2.2 s wait before the snap
+        self.change_at = self.t;
+    }
+
+    fn finish_change(&mut self, rig: &mut Rig, quiet: bool) {
+        let Some(n) = self.change_to.take() else { return };
+        if !std::ptr::eq(n, rig.outfit) { rig.apply_outfit(n); }
+        if quiet { return; }
+        if std::ptr::eq(n, rig.outfit) && rig.has(n.greet) { self.play(rig, n.greet); } else { self.idle(rig); }
+        if let Some((e, _)) = rig.current(T_BODY) { rig.set_mix_duration(e, 0.0); }   // invisible after the snap: no blend from it
+    }
+
+    /// Radius in px when (x, y) is on her head (between the head bone and the top of her headdress), else 0.
+    fn head_hit(rig: &Rig, v: &View, x: i32, y: i32) -> f64 {
+        let (Some(h), Some(t)) = (rig.bone("front_head"), rig.bone("front_headdress_0")) else { return 0.0 };
+        let (h, t) = (v.to_screen(h), v.to_screen(t));
+        let (cx, cy) = ((h.0 + t.0) / 2.0, (h.1 + t.1) / 2.0);
+        let r = (t.0 - h.0).hypot(t.1 - h.1) * 0.9;
+        if (x as f64 - cx).hypot(y as f64 - cy) < r { r } else { 0.0 }
+    }
+
+    /// The game's CharacterHitArea for a click (pet.js hitArea).
+    pub fn hit_area(&self, rig: &Rig, v: &View, x: i32, y: i32) -> &'static str {
+        let p = |n: &str| rig.bone(n).map(|b| v.to_screen(b));
+        let (Some(face), Some(neck), Some(waist), Some(knee)) = (p("front_face"), p("front_neck"), p("front_body_b"), p("front_Lleg_1")) else { return "TouchBody" };
+        let (x, y) = (x as f64, y as f64);
+        let r = (waist.1 - neck.1).abs() * 0.45;   // about a hand at her current size
+        if [p("front_Lhand"), p("front_Rhand")].iter().flatten().any(|h| (x - h.0).hypot(y - h.1) < r) { return "TouchHand"; }
+        if y < neck.1 + r * 0.2 && (x - face.0).hypot(y - face.1) < r * 1.4 { return "TouchFace"; }
+        if y < waist.1 && (x - neck.0).abs() < r * 1.6 { return if self.adult { "TouchChest" } else { "TouchBody" }; }
+        if y < waist.1 + (knee.1 - waist.1) * 0.75 { return if self.adult { "TouchSkirt" } else { "TouchBody" }; }
+        "TouchLeg"
+    }
+
+    fn look_at_you(&mut self, delay: f64) { self.look_from = self.t + delay; self.look_until = self.look_from + LOOK_S; }
+
+    fn start_pat(&mut self, rig: &mut Rig) {
+        if self.patting || self.down.as_ref().is_some_and(|d| d.patted) { return; }
+        self.patting = true;
+        if let Some(d) = self.down.as_mut() { d.patted = true; }
+        let a = rig.outfit.rub_head;
+        self.play(rig, a);
+        rig.pat = rig.current(T_BODY).map(|(e, _)| e);
+    }
+    fn stop_pat(&mut self, rig: &mut Rig) {
+        if !self.patting { return; }
+        self.patting = false;
+        rig.pat = None;   // the loop lets go: rub_head plays its ending, then idle
+        self.look_at_you(3.0);
+    }
+
+    pub fn input(&mut self, rig: &mut Rig, v: &View, ev: Input) {
+        match ev {
+            Input::Down(x, y) => {
+                let head = if self.falling { 0.0 } else { Self::head_hit(rig, v, x, y) };
+                self.down = Some(Down { x, y, head, patted: false, grab: (x - v.x, y - v.y) });
+            }
+            Input::Up => {
+                let Some(d) = self.down.take() else { return };
+                if !self.dragging { self.look_at_you(2.5); }
+                if self.patting { self.stop_pat(rig); }
+                if self.dragging { self.dragging = false; self.falling = true; return; }   // keeps the falling loop until landed()
+                if d.patted { return; }
+                if d.head > 0.0 { self.down = Some(d); self.start_pat(rig); self.down = None; self.stop_pat(rig); return; }   // a click on her head: one pat
+                let area = self.hit_area(rig, v, d.x, d.y);
+                let dbl = self.t - self.last_click < 0.38;
+                self.last_click = self.t;
+                crate::log_line(&format!("click {area}{}", if dbl { " (double)" } else { "" }));
+                // shortcut: the game's per-area reactions (fire(area)) arrive with the dialogue tables in Phase 3
+                let a = self.pick(rig.outfit.actions);
+                self.play(rig, a);
+            }
+            Input::Outfit(name) => { let o = rig::outfit(name); self.change_outfit(rig, o); }
+        }
+    }
+
+    /// The drag ended in the air: falling loop (pet.js onPerchLost/dragEnd); on the floor already: nothing to do.
+    pub fn fall_start(&mut self, rig: &mut Rig, in_air: bool) {
+        if in_air && rig.has(rig.outfit.falling) {
+            rig.ctl.animation_state.set_empty_animation(T_FACE, 0.1);
+            let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, rig.outfit.falling, true);
+            self.busy = true;
+            self.falling = true;
+        } else {
+            self.landed(rig);
+        }
+    }
+
+    pub fn landed(&mut self, rig: &mut Rig) {
+        self.falling = false;
+        let falled = rig.outfit.falled;
+        if rig.has(falled) { self.play(rig, falled); } else { self.idle(rig); }
+    }
+
+    /// Caught mid-fall.
+    pub fn caught(&mut self) { self.falling = false; }
+
+    pub fn tick(&mut self, rig: &mut Rig, v: &View, cursor: (i32, i32), dt: f64) -> Act {
+        self.t += dt;
+        if cursor != self.cursor { self.cursor = cursor; self.cursor_at = self.t; }
+        let mut act = Act::None;
+
+        // pressed: rubbing her head is a pat, moving > 6 px is a drag
+        if let Some(d) = &self.down {
+            let moved = ((cursor.0 - d.x) as f64).hypot((cursor.1 - d.y) as f64);
+            if d.head > 0.0 && !self.dragging && moved < d.head * 2.5 {
+                if moved > 4.0 * v.dpi { self.start_pat(rig); }
+            } else if !self.dragging && moved > 6.0 * v.dpi {
+                let grab = d.grab;
+                self.stop_pat(rig);
+                if self.change_to.is_some() { self.finish_change(rig, true); }   // dragged mid-change: just swap the skin
+                self.dragging = true;
+                self.falling = false;
+                self.then = None;
+                self.busy = true;
+                rig.ctl.animation_state.set_empty_animation(T_FACE, 0.1);
+                let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, rig.outfit.falling, true);
+                act = Act::StartDrag { grab };
+            }
+        }
+
+        // outfit change: snap, then swap when it completes
+        if self.change_to.is_some() && !self.dragging && self.then.is_none() && self.t >= self.change_at {
+            let snap = rig.outfit.snap;
+            match rig.play(snap, false) { Some(e) => self.then = Some((e, Then::Changed)), None => self.finish_change(rig, false) }
+        }
+
+        // one-shot actions: back to idle (or finish the change) when they end; anything that replaced them cancels
+        if let Some((e, _)) = self.then {
+            match rig.current(T_BODY) {
+                Some((cur, _)) if cur == e => if rig.finished(e) {
+                    let (_, then) = self.then.take().unwrap();
+                    match then { Then::Idle => self.idle(rig), Then::Changed => self.finish_change(rig, false) }
+                },
+                _ => { self.then = None; if self.change_to.is_some() { self.finish_change(rig, true); } }
+            }
+        }
+
+        self.look(rig, v, dt);
+        if !self.busy && !self.dragging && !self.falling && self.down.is_none() { self.idle_timer -= dt; if self.idle_timer <= 0.0 { self.next_behavior(rig); } }
+        act
+    }
+
+    /// shortcut: random action from the outfit's set; life.js nextBehavior (walks, sofa, snack, sleep...) is Phase 3.
+    fn next_behavior(&mut self, rig: &mut Rig) {
+        let a = self.pick(rig.outfit.actions);
+        self.play(rig, a);
+    }
+
+    fn look(&mut self, rig: &mut Rig, v: &View, dt: f64) {
+        if self.t > self.next_glance && self.t - self.cursor_at < 2.0 { self.look_at_you(0.0); self.next_glance = self.t + 45.0 + self.rand() * 60.0; }
+        let anim = rig.current(T_BODY).map(|c| c.1).unwrap_or_default();
+        let face = rig.current(T_FACE).map(|c| c.1).unwrap_or_default();
+        let mut target = (0.0, 0.0);
+        let allowed = !NO_LOOK.iter().any(|n| anim.contains(n)) && !NO_LOOK_PREFIX.iter().any(|n| anim.starts_with(n))
+            && (face.is_empty() || face.contains("blink") || face.contains("none"));
+        if self.t >= self.look_from && self.t < self.look_until && !self.dragging && !self.patting && allowed {
+            if let Some(f) = rig.bone("face_front") {
+                let (hx, hy) = v.to_screen(f);
+                target = (((self.cursor.0 as f64 - hx) / (260.0 * v.dpi)).clamp(-1.0, 1.0), ((hy - self.cursor.1 as f64) / (320.0 * v.dpi)).clamp(-1.0, 1.0));
+            }
+        }
+        let k = (dt * 5.0).min(1.0);
+        self.look.0 += (target.0 - self.look.0) * k;
+        self.look.1 += (target.1 - self.look.1) * k;
+        rig.look = (self.look.0 as f32, self.look.1 as f32);
+    }
+
+    /// Pulled out of bed she takes her pillow along (life.js sleep activity, Phase 3).
+    pub fn keep_pillow(&mut self, rig: &mut Rig) { self.pillow_until = self.t + PILLOW_S; rig.bedding = true; let o = rig.outfit; rig.apply_outfit(o); }
+
+    pub fn pillow_expired(&mut self, rig: &mut Rig) {
+        if rig.bedding && self.t > self.pillow_until { rig.bedding = false; let o = rig.outfit; rig.apply_outfit(o); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_clothes_follow_life_js() {
+        for h in 0..24 { assert_eq!(Pet::clock_outfit(h).name, if (8..21).contains(&h) { "casual" } else { "pajamas" }, "hour {h}"); }
+    }
+
+    #[test]
+    fn view_maps_world_to_screen() {
+        let v = View { x: 100, y: 50, w: 600.0, h: 800.0, zoom: 10.0, cx: 0.0, cy: 4000.0, dpi: 1.0 };
+        assert_eq!(v.to_screen((0.0, 4000.0)), (400.0, 450.0));
+        assert_eq!(v.to_screen((100.0, 3000.0)), (410.0, 550.0));
+    }
+
+    #[test]
+    fn rand_stays_in_unit_range() {
+        let mut p = Pet::new(42);
+        for _ in 0..1000 { let r = p.rand(); assert!((0.0..1.0).contains(&r)); }
+    }
+
+    /// LILITH_RIP=<rip folder> cargo test -p lilith-app real_pet -- --ignored
+    #[test]
+    #[ignore]
+    fn real_pet() {
+        let rip = std::path::PathBuf::from(std::env::var("LILITH_RIP").expect("LILITH_RIP"));
+        let mut rig = Rig::load(&rip, 1.0 / 16.0).unwrap();
+        let mut pet = Pet::new(7);
+        let (w, h) = (600.0, 800.0);
+        let (zoom, cx, cy) = rig.camera(w, h);
+        let v = View { x: 0, y: 0, w, h, zoom, cx, cy, dpi: 1.0 };
+        let step = |pet: &mut Pet, rig: &mut Rig, n: usize, cur: (i32, i32)| { let mut a = Act::None; for _ in 0..n { rig.update(1.0 / 60.0); let r = pet.tick(rig, &v, cur, 1.0 / 60.0); if r != Act::None { a = r; } } a };
+        pet.check_clock(&mut rig, 12);
+        assert_eq!(rig.outfit.name, "casual");
+        step(&mut pet, &mut rig, 30, (0, 0));
+        // clock crosses 21:00: snap, then pajamas
+        pet.check_clock(&mut rig, 21);
+        step(&mut pet, &mut rig, 600, (0, 0));
+        assert_eq!(rig.outfit.name, "pajamas");
+        // click on her belly: an action from the pajamas set
+        let belly = v.to_screen(rig.bone("front_body_b").unwrap());
+        let b = (belly.0 as i32, belly.1 as i32);
+        pet.input(&mut rig, &v, Input::Down(b.0, b.1));
+        pet.input(&mut rig, &v, Input::Up);
+        let anim = rig.current(T_BODY).unwrap().1;
+        assert!(PAJAMAS.actions.contains(&anim.as_str()), "{anim}");
+        // pat: press on the head and rub
+        step(&mut pet, &mut rig, 400, (0, 0));
+        let hd = v.to_screen(rig.bone("front_head").unwrap());
+        let hp = (hd.0 as i32, hd.1 as i32 - 10);
+        pet.input(&mut rig, &v, Input::Down(hp.0, hp.1));
+        step(&mut pet, &mut rig, 5, (hp.0 + 6, hp.1));
+        assert_eq!(rig.current(T_BODY).unwrap().1, "stand_pajamas_rub_head");
+        step(&mut pet, &mut rig, 200, (hp.0 + 6, hp.1));   // keeps looping while held
+        assert_eq!(rig.current(T_BODY).unwrap().1, "stand_pajamas_rub_head");
+        pet.input(&mut rig, &v, Input::Up);
+        // drag from the belly
+        step(&mut pet, &mut rig, 300, (0, 0));
+        pet.input(&mut rig, &v, Input::Down(b.0, b.1));
+        let a = step(&mut pet, &mut rig, 3, (b.0 + 20, b.1 + 5));
+        assert_eq!(a, Act::StartDrag { grab: b });
+        assert_eq!(rig.current(T_BODY).unwrap().1, "stand_pajamas_falling");
+        pet.input(&mut rig, &v, Input::Up);
+        pet.landed(&mut rig);
+        step(&mut pet, &mut rig, 400, (0, 0));
+        assert_eq!(rig.current(T_BODY).unwrap().1, PAJAMAS.idle);
+        // tray pick: back to casual
+        pet.input(&mut rig, &v, Input::Outfit("casual"));
+        step(&mut pet, &mut rig, 600, (0, 0));
+        assert_eq!(rig.outfit.name, "casual");
+    }
+}
