@@ -28,8 +28,57 @@ pub fn physics_delta(prev: (i32, i32), now: (i32, i32), dpi_scale: f64) -> (f64,
     (((now.0 - prev.0) as f64).clamp(-lim, lim), ((now.1 - prev.1) as f64).clamp(-lim, lim))
 }
 
+/// One poof sparkle (pet.js poof + index.html @keyframes spk), in window px and seconds since the burst.
+#[derive(Clone, Copy, Debug)]
+pub struct Sparkle { pub x: f64, pub y: f64, pub z: f64, pub delay: f64, pub dx: f64, pub dy: f64, pub dot: bool }
+
+pub const SPARK_LIFE: f64 = 0.9 + 0.18;
+
+/// 34 sparkles over her bounds (x0, y0, x1, y1), biased to her middle; sizes and drift in CSS px times dpi.
+pub fn burst(r: &mut impl FnMut() -> f64, b: (f64, f64, f64, f64), dpi: f64) -> Vec<Sparkle> {
+    (0..34).map(|_| {
+        let mid = |r: &mut dyn FnMut() -> f64| (r() + r()) / 2.0;
+        let dot = r() < 0.35;
+        let (mx, my) = (mid(r), mid(r));
+        Sparkle { x: b.0 + (b.2 - b.0) * mx, y: b.1 + (b.3 - b.1) * my, z: (9.0 + r() * 16.0) * dpi, delay: r() * 0.18,
+            dx: (r() - 0.5) * 30.0 * dpi, dy: (-8.0 - r() * 22.0) * dpi, dot }
+    }).collect()
+}
+
+impl Sparkle {
+    /// (x, y, size, rotation deg, opacity) at t s after the burst; None before its delay or once it's gone.
+    /// 0-30%: fades in, scale .2 -> 1, 0 -> 40 deg; 30-100%: drifts by (dx, dy), scale 1 -> .3, 40 -> 110 deg, fades out.
+    pub fn at(&self, t: f64) -> Option<(f64, f64, f64, f64, f64)> {
+        let u = (t - self.delay) / 0.9;
+        if !(0.0..1.0).contains(&u) { return None; }
+        let ease = |p: f64| 1.0 - (1.0 - p) * (1.0 - p);
+        Some(if u < 0.3 {
+            let p = ease(u / 0.3);
+            (self.x, self.y, self.z * (0.2 + 0.8 * p), 40.0 * p, p)
+        } else {
+            let p = ease((u - 0.3) / 0.7);
+            (self.x + self.dx * p, self.y + self.dy * p, self.z * (1.0 - 0.7 * p), 40.0 + 70.0 * p, 1.0 - p)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sparkles_burst_then_fade() {
+        let mut seed = 7u64;
+        let mut r = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 11) as f64 / (1u64 << 53) as f64 };
+        let s = super::burst(&mut r, (100.0, 50.0, 300.0, 650.0), 1.0);
+        assert_eq!(s.len(), 34);
+        assert!(s.iter().all(|k| (100.0..=300.0).contains(&k.x) && (50.0..=650.0).contains(&k.y) && (9.0..=25.0).contains(&k.z)));
+        let k = s[0];
+        assert!(k.at(k.delay - 0.01).is_none() && k.at(k.delay + 0.95).is_none());
+        let peak = k.at(k.delay + 0.27).unwrap();
+        assert!((peak.4 - 1.0).abs() < 1e-9 && (peak.2 - k.z).abs() < 1e-9);
+        let late = k.at(k.delay + 0.85).unwrap();
+        assert!(late.4 < 0.1 && late.1 < k.y, "fading and drifting up");
+    }
+
     use super::*;
 
     fn land_time(hz: f64) -> f64 {

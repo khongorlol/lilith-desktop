@@ -493,7 +493,7 @@ pub fn run() -> std::result::Result<(), String> {
     log(&format!("start {}x{} at {},{} scale {scale}", w, h, bounds.left, bounds.top));
     crate::menu::add_tray(hwnd);
     if let Some(t) = arg("--chat") { s.chat_in.lock().unwrap().push(t); }   // test aid: one chat line at start, as if typed
-    match arg("--act").as_deref() { Some("chair") => s.input.lock().unwrap().push(pet::Input::Sys("act-chair")), Some("sleep") => s.input.lock().unwrap().push(pet::Input::Sys("act-sleep")), Some("lie") => s.input.lock().unwrap().push(pet::Input::Sys("act-lie")), Some("sit") => s.input.lock().unwrap().push(pet::Input::Sys("act-sit")), _ => {} }   // test aid
+    match arg("--act").as_deref() { Some("chair") => s.input.lock().unwrap().push(pet::Input::Sys("act-chair")), Some("sleep") => s.input.lock().unwrap().push(pet::Input::Sys("act-sleep")), Some("lie") => s.input.lock().unwrap().push(pet::Input::Sys("act-lie")), Some("sit") => s.input.lock().unwrap().push(pet::Input::Sys("act-sit")),  _ => {} }   // test aid
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
         if RegisterHotKey(Some(hwnd), HOTKEY_TUCK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C' as u32).is_err() { log("Ctrl+Alt+C is taken by another app"); }
@@ -589,7 +589,11 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let (mut w, normal_w) = (w, w);
     let (mut h, normal_h) = (h, h);
     let mut normal_rect: Option<RECT> = None;   // the standing window while a wide pose (sofa, bed) is framed
+    let mut act_tuck_at = std::env::args().collect::<Vec<_>>().windows(2).any(|a| a[0] == "--act" && a[1] == "tuck").then(Instant::now);
     let mut poof = 9.0f64;   // seconds since the window jumped for a new frame
+    // pet.js poof sparkles: a burst over her when she vanishes for a jump (frames, sitting, tuck)
+    let (mut sparks, mut spark_t, mut burst_req): (Vec<crate::motion::Sparkle>, f64, bool) = (vec![], 9.0, false);
+    let mut spark_rng = lilith_life::Rng(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64) | 1);
     let (mut sit_px, mut sit_up) = (0i32, 0i32);   // sitting / lying on an edge: window px below the ledge, px of headroom added on top
     let t0 = Instant::now();
     let scale_tex = rig::texture_scale(h as f64, QUALITY.load(SeqCst));
@@ -771,7 +775,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 prev_pos = (x, top);
                 gfx.resize(w, h).map_err(|e| format!("resize: {e}"))?;
                 (sit_px, sit_up) = (npx, nup);
-                if s.dragging.load(SeqCst) { s.grab_x.store(s.grab_x.load(SeqCst).min(w as i32 / 2), SeqCst); s.grab_y.store(h as i32 / 3, SeqCst); } else { poof = 0.0; }
+                if s.dragging.load(SeqCst) { s.grab_x.store(s.grab_x.load(SeqCst).min(w as i32 / 2), SeqCst); s.grab_y.store(h as i32 / 3, SeqCst); } else { poof = 0.0; burst_req = true; }
                 log(&format!("seat {npx} px below the ledge, headroom {nup} px"));
             }
             rig.seat_shift = if ok { units } else { 0.0 };
@@ -927,7 +931,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             perch = None;
             prev_pos = (s.win_x.load(SeqCst), s.win_y.load(SeqCst));
             if s.dragging.load(SeqCst) { s.grab_x.store(w as i32 / 2, SeqCst); s.grab_y.store(h as i32 / 3, SeqCst); }   // picked up off the sofa / out of bed: held by her middle
-            else { poof = 0.0; }
+            else { poof = 0.0; burst_req = true; }
         }
         poof += dt;
         if tuck_anim.is_none() { alpha = ((poof - POOF_HIDE) / POOF_FADE).clamp(0.0, 1.0) as f32; }
@@ -962,6 +966,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             }
         }
 
+        if act_tuck_at.is_some_and(|t: Instant| t.elapsed().as_secs() >= 4) { act_tuck_at = None; want_tuck = Some((!pet.tucked, false)); }   // test aid: --act tuck, 4 s in
         if let Some((on, auto)) = want_tuck.take() {
             if !auto && !on && auto_tucked { auto_tucked = false; full_dismissed = true; }   // you woke her during a fullscreen: stays out until it ends
             if auto && on && pet.setup_on() { /* the opening runs to its end; she hides once it's done */ }
@@ -982,6 +987,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 if pet.sit_req.take().is_some() { rig.seat_shift = 0.0; rig.head_up = 0.0; (sit_px, sit_up) = (0, 0); }
                 s.tucked.store(on, SeqCst);
                 tuck_anim = Some(TuckAnim { on, t: 0.0, to, right, moved: false });
+                burst_req = true;
             }
         }
         if let Some(a) = tuck_anim.as_mut() {
@@ -997,6 +1003,8 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 h = (r.bottom - r.top) as u32;
                 gfx.resize(w, h).map_err(|e| format!("resize: {e}"))?;
                 pet.tuck_done(&mut rig, a.on, a.right);
+                sparks.clear();   // the old ones were in the old spot
+                burst_req = true;
             }
             alpha = if a.moved { ((a.t - TUCK_MOVE) / TUCK_FADE).min(1.0) as f32 } else { (1.0 - a.t / TUCK_FADE).max(0.0) as f32 };
             if a.moved && a.t >= TUCK_MOVE + TUCK_FADE {
@@ -1098,6 +1106,25 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         }
 
         gfx.draw(&rs, (zoom, cx, cy), false, alpha).map_err(|e| format!("draw: {e}"))?;
+        if std::mem::take(&mut burst_req) {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for v in rs.iter().flat_map(|r| r.vertices.iter()) { x0 = x0.min(v[0]); x1 = x1.max(v[0]); y0 = y0.min(v[1]); y1 = y1.max(v[1]); }
+            if x0 <= x1 {
+                let px = |x: f32, y: f32| (w as f64 / 2.0 + (x as f64 - cx) / zoom, h as f64 / 2.0 - (y as f64 - cy) / zoom);
+                let (a, b) = (px(x0, y1), px(x1, y0));
+                let (a, b) = ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)));   // a mirrored skeleton flips x
+                sparks.extend(crate::motion::burst(&mut || spark_rng.f(), (a.0, a.1, b.0, b.1), dpi));
+                spark_t = 0.0;
+            }
+        }
+        if !sparks.is_empty() {
+            spark_t += dt.min(0.05);   // the first frame's dt can hold the whole load
+            if spark_t > crate::motion::SPARK_LIFE { sparks.clear(); }
+            let list: Vec<crate::gfx::Spark> = sparks.iter().filter_map(|k| k.at(spark_t)).map(|(x, y, size, rot, opacity)| crate::gfx::Spark { x: x as f32, y: y as f32, size: size as f32, rot: rot as f32, opacity: opacity as f32, dot: false }).collect();
+            let dots: Vec<bool> = sparks.iter().filter(|k| k.at(spark_t).is_some()).map(|k| k.dot).collect();
+            let list: Vec<crate::gfx::Spark> = list.into_iter().zip(dots).map(|(k, dot)| crate::gfx::Spark { dot, ..k }).collect();
+            if let Err(e) = gfx.sparks(&list) { log(&format!("sparks: {e}")); sparks.clear(); }
+        }
         let top = rs.iter().flat_map(|r| r.vertices.iter()).map(|v| v[1]).fold(f32::MIN, f32::max) as f64;
         s.head_y.store((h as f64 / 2.0 - (top - cy) / zoom) as i32, SeqCst);
         if let Some((text, opacity)) = pet.talk.bubble() {

@@ -60,6 +60,9 @@ pub struct Gfx {
 }
 
 /// The speech bubble as pet.js styles it: white, rounded, a dark offset shadow, ink text, centred over her head.
+/// One sparkle this frame (index.html .spk / .spk.dot): centre px, size px, rotation deg, opacity.
+pub struct Spark { pub x: f32, pub y: f32, pub size: f32, pub rot: f32, pub opacity: f32, pub dot: bool }
+
 pub struct Bubble<'a> { pub text: &'a str, pub bottom: f32, pub opacity: f32, pub dpi: f32 }
 
 fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
@@ -290,6 +293,64 @@ impl Gfx {
         Ok(())
     }
 
+    fn d2d_target(&mut self) -> Result<()> {
+        if self.d2d_target.is_none() {
+            let surf: IDXGISurface = unsafe { self.swap.GetBuffer(0)? };
+            let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, ..Default::default() };
+            self.d2d_target = Some(unsafe { self.d2d.CreateBitmapFromDxgiSurface(&surf, Some(&props))? });
+        }
+        Ok(())
+    }
+
+    /// The poof sparkles (pet.js poof) over this frame: 4-point stars in a white-pink-blue gradient, and soft dots.
+    pub fn sparks(&mut self, list: &[Spark]) -> Result<()> {
+        if list.is_empty() { return Ok(()); }
+        self.d2d_target()?;
+        let stop = |p: f32, r: f32, g: f32, b: f32, a: f32| D2D1_GRADIENT_STOP { position: p, color: D2D1_COLOR_F { r, g, b, a } };
+        unsafe {
+            let d = &self.d2d;
+            let f = d.GetFactory()?;
+            // unit star from the clip-path polygon, centred on 0 (size 1)
+            let star = f.CreatePathGeometry()?;
+            let sink = star.Open()?;
+            let pts = [(50.0, 0.0), (60.0, 40.0), (100.0, 50.0), (60.0, 60.0), (50.0, 100.0), (40.0, 60.0), (0.0, 50.0), (40.0, 40.0)]
+                .map(|(x, y): (f32, f32)| Vector2 { X: x / 100.0 - 0.5, Y: y / 100.0 - 0.5 });
+            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&pts[1..]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            // radial-gradient(circle, ...) reaches the farthest corner: radius sqrt(2)/2 of the box
+            let grad = |stops: &[D2D1_GRADIENT_STOP]| -> Result<ID2D1RadialGradientBrush> {
+                let c = d.cast::<ID2D1RenderTarget>()?.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                d.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: Vector2 { X: 0.0, Y: 0.0 }, gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 }, radiusX: 0.7071, radiusY: 0.7071 }, None, &c)
+            };
+            let star_b = grad(&[stop(0.0, 1.0, 1.0, 1.0, 1.0), stop(0.35, 1.0, 1.0, 1.0, 1.0), stop(0.6, 1.0, 0.827, 0.918, 1.0), stop(1.0, 0.722, 0.827, 1.0, 1.0)])?;
+            let dot_b = grad(&[stop(0.0, 1.0, 1.0, 1.0, 0.95), stop(0.25, 1.0, 1.0, 1.0, 0.95), stop(0.5, 1.0, 0.745, 0.882, 0.5), stop(0.72, 1.0, 0.745, 0.882, 0.0)])?;
+            let glow_b = grad(&[stop(0.0, 1.0, 1.0, 1.0, 0.55), stop(0.7, 1.0, 1.0, 1.0, 0.0)])?;   // drop-shadow(0 0 3px #fff)
+            let circle = D2D1_ELLIPSE { point: Vector2 { X: 0.0, Y: 0.0 }, radiusX: 0.7071, radiusY: 0.7071 };
+            d.SetTarget(&self.d2d_target.as_ref().unwrap().cast::<ID2D1Image>()?);
+            d.BeginDraw();
+            for k in list {
+                let m = Matrix3x2::scale(k.size, k.size) * Matrix3x2::rotation(k.rot) * Matrix3x2::translation(k.x, k.y);
+                d.SetTransform(&m);
+                if k.dot {
+                    dot_b.SetOpacity(k.opacity);
+                    d.FillEllipse(&circle, &dot_b);
+                } else {
+                    glow_b.SetOpacity(k.opacity);
+                    d.FillEllipse(&circle, &glow_b);
+                    star_b.SetOpacity(k.opacity);
+                    d.FillGeometry(&star, &star_b, None);
+                }
+            }
+            d.SetTransform(&Matrix3x2::identity());
+            d.EndDraw(None, None)?;
+            d.SetTarget(None);
+        }
+        Ok(())
+    }
+
     /// Draw the speech bubble over this frame (after `draw`). bottom: px y its bottom edge sits at.
     pub fn bubble(&mut self, b: &Bubble) -> Result<()> {
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
@@ -299,12 +360,7 @@ impl Gfx {
             unsafe { fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * 1.4, size * 1.1)?; }
             self.fonts = Some((size, fmt));
         }
-        if self.d2d_target.is_none() {
-            let surf: IDXGISurface = unsafe { self.swap.GetBuffer(0)? };
-            let props = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, ..Default::default() };
-            self.d2d_target = Some(unsafe { self.d2d.CreateBitmapFromDxgiSurface(&surf, Some(&props))? });
-        }
+        self.d2d_target()?;
         let fmt = &self.fonts.as_ref().unwrap().1;
         let (padx, pady) = (14.0 * b.dpi, 7.0 * b.dpi);
         let text: Vec<u16> = b.text.encode_utf16().collect();
