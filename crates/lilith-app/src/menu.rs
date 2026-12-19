@@ -40,6 +40,7 @@ pub fn get() -> Settings { SETTINGS.lock().unwrap().clone().unwrap_or_else(cfg::
 pub fn str_of(s: &Settings, k: &str) -> String { s.get(k).and_then(Value::as_str).unwrap_or("").to_owned() }
 pub fn flag(s: &Settings, k: &str) -> bool { s.get(k).and_then(Value::as_bool).unwrap_or(false) }
 
+pub fn set_value(k: &str, v: Value) { set(k, v) }
 fn set(k: &str, v: Value) {
     let mut g = SETTINGS.lock().unwrap();
     let s = g.get_or_insert_with(cfg::defaults);

@@ -279,6 +279,11 @@ fn rip_dir() -> std::path::PathBuf {
 
 pub fn run() -> std::result::Result<(), String> {
     std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
+    if std::env::args().any(|a| a == "--find-game") {   // test aid: the first-run game search, no UI
+        let g = lilith_core::firstrun::find_game(std::env::var_os("LILITH_GAME").map(std::path::PathBuf::from).as_deref(), None, &lilith_core::firstrun::steam_roots());
+        log(&format!("find-game: {:?}, rip missing {:?}", g, lilith_core::firstrun::rip_missing(&rip_dir())));
+        return Ok(());
+    }
     // One Rust Lilith at a time (separate from 1.0.x so both can run side by side for comparison).
     let _mutex = unsafe { CreateMutexW(None, true, w!("Local\\LilithRustSingleInstance")) }.map_err(|e| e.to_string())?;
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return Ok(()); }
@@ -286,7 +291,9 @@ pub fn run() -> std::result::Result<(), String> {
 
     // Spike: defaults, never reads or writes 1.0.x settings. --display <index> / --quality low|auto|high / --x <px> for side-by-side runs.
     let arg = |name: &str| std::env::args().skip_while(|a| a != name).nth(1);
+    crate::setup::migrate(&crate::menu::dir());   // first 2.0 start: take over 1.0.x settings and your day (copied)
     let mut settings = crate::menu::load();
+    if !crate::setup::prepare_rip(&rip_dir()) { return Ok(()); }   // first run: her files from your game, once
     if let Some(d) = arg("--display") { settings.insert("display".into(), d.into()); }   // this run only, not saved
     let quality = match arg("--quality").as_deref() { Some("high") => 1, Some("low") => -1, Some(_) => 0, None => quality_of(&settings) };
     QUALITY.store(quality, SeqCst);

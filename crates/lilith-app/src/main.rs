@@ -20,6 +20,8 @@ mod gfx;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod setup;
+#[cfg(windows)]
 mod win;
 
 fn main() {
