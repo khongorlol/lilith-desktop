@@ -145,6 +145,8 @@ impl Talk {
     pub fn show_default(&mut self, text: &str) { let ms = (text.chars().count() as f64 * 80.0).max(3000.0); self.show(text, ms); }
 
     /// The bubble now: text and opacity (0.25 s fade in and out like the CSS transition).
+    /// The text on show, even on its first frame (bubble() is None while opacity is still 0).
+    pub fn shown_text(&self) -> Option<&str> { self.shown.as_ref().map(|s| s.text.as_str()) }
     pub fn bubble(&self) -> Option<(&str, f32)> {
         let s = self.shown.as_ref()?;
         let fade_in = ((self.t - s.at) / 0.25).min(1.0);

@@ -902,9 +902,10 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 crate::chat::ChatEv::Token(t) => pet.chat_token(&t),
                 crate::chat::ChatEv::End(_) if turn == narrate_turn => {   // narration: not part of her chat history; a click shows Claude's reply
                     pet.chat_end(&mut rig);
-                    if let Some(t) = pet.talk.bubble().map(|b| b.0.to_owned()) { let more = lilith_life::i18n::t(&lang, "claude.clickReply", &[]); pet.talk.show_action(&format!("{t}\n{more}"), 15_000.0, "reply"); }
+                    log(&format!("drive: narrated ({} chars)", pet.talk.shown_text().map_or(0, |b| b.chars().count())));
+                    if let Some(t) = pet.talk.shown_text().map(str::to_owned) { let more = lilith_life::i18n::t(&lang, "claude.clickReply", &[]); pet.talk.show_action(&format!("{t}\n{more}"), 15_000.0, "reply"); }
                 }   // narration: not part of her chat history
-                crate::chat::ChatEv::Error(..) if turn == narrate_turn => { let t = lilith_life::i18n::t(&lang, "claude.finished", &[]); pet.talk.show_action(&t, 15_000.0, "reply"); }
+                crate::chat::ChatEv::Error(ref e, _) if turn == narrate_turn => { log(&format!("drive: narration failed: {e}")); let t = lilith_life::i18n::t(&lang, "claude.finished", &[]); pet.talk.show_action(&t, 15_000.0, "reply"); }
                 crate::chat::ChatEv::End(full) => {
                     pet.chat_end(&mut rig);
                     history.push(serde_json::json!({ "role": "user", "content": std::mem::take(&mut chat_user) }));

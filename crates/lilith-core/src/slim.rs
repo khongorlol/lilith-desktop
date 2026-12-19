@@ -7,6 +7,8 @@ pub const LIMITS: &[(&str, usize)] = &[
     ("hook_event_name", 80), ("session_id", 128), ("cwd", 4096), ("tool_name", 80), ("prompt", 300),
     ("message", 2000), ("notification_type", 80), ("last_assistant_message", 4000), ("source", 80), ("reason", 500),
 ];
+// lilith-mcp's own events (hook_event_name "LilithMcp"): what Claude asked her to say, emote, notify or ask
+const MCP_LIMITS: &[(&str, usize)] = &[("tool", 20), ("text", 300), ("name", 40), ("title", 300), ("body", 300), ("question", 300)];
 const INPUT_LIMITS: &[(&str, usize)] = &[("command", 200), ("pattern", 120), ("description", 200)];
 
 /// JS `cut`: over `n` UTF-16 units -> first `n` + '…'.
@@ -34,6 +36,15 @@ pub fn slim(evt: &Value) -> Value {
         }
         out.insert("tool_input".into(), Value::Object(input));
     }
+    if evt.get("hook_event_name").and_then(Value::as_str) == Some("LilithMcp") {
+        for &(key, limit) in MCP_LIMITS {
+            if let Some(s) = evt.get(key).and_then(Value::as_str) { out.insert(key.into(), cut(s, limit).into()); }
+        }
+        if let Some(c) = evt.get("choices").and_then(Value::as_array) {
+            out.insert("choices".into(), c.iter().filter_map(Value::as_str).take(4).map(|s| Value::from(cut(s, 60))).collect());
+        }
+        if let Some(p) = evt.get("reply_port").and_then(Value::as_u64).filter(|p| *p <= 65535) { out.insert("reply_port".into(), p.into()); }
+    }
     Value::Object(out)
 }
 
@@ -56,5 +67,9 @@ mod tests {
         assert_eq!(utf16_len(s["prompt"].as_str().unwrap()), 301);
         assert_eq!(slim(&json!([1])), json!({}));
         assert_eq!(slim(&json!({ "tool_input": [1] })), json!({}));
+        // her MCP fields pass only on LilithMcp events
+        let m = json!({ "hook_event_name": "LilithMcp", "tool": "ask", "question": "q", "choices": ["a", "b", 3], "reply_port": 5000, "transcript_path": "/x" });
+        assert_eq!(slim(&m), json!({ "hook_event_name": "LilithMcp", "tool": "ask", "question": "q", "choices": ["a", "b"], "reply_port": 5000 }));
+        assert!(slim(&json!({ "hook_event_name": "Stop", "text": "t" })).get("text").is_none());
     }
 }
