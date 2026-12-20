@@ -1,0 +1,3 @@
+# Cross-compiling the Windows app from Linux (CI builds natively on windows-2025 with MSVC).
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"

@@ -7,6 +7,8 @@
 
 <p align="center">
   <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-b9a8db?style=flat-square&labelColor=211d2d">
+  <img alt="macOS and Linux preview" src="https://img.shields.io/badge/macOS_%26_Linux-preview-b9a8db?style=flat-square&labelColor=211d2d">
+  <img alt="Native Rust" src="https://img.shields.io/badge/Built_with-Rust-d8b6cb?style=flat-square&labelColor=211d2d">
   <img alt="Original game voice" src="https://img.shields.io/badge/Voice-original_game-d8b6cb?style=flat-square&labelColor=211d2d">
   <img alt="Optional local chat" src="https://img.shields.io/badge/Chat-local_Ollama-abc7d9?style=flat-square&labelColor=211d2d">
   <img alt="Unofficial fan project" src="https://img.shields.io/badge/Unofficial-fan_project-c8bedc?style=flat-square&labelColor=211d2d">
@@ -26,7 +28,7 @@ The creators had already given her the model, the animations, the voices, and al
 
 So I added Claude Code reactions, time awareness, music controls, and optional local chat. I'm trying to keep what made her feel like Lilith in the first place, especially her original voice and interactions.
 
-> **Lilith:** “He says it's a project. I think he just wanted me to stay a little longer.”
+> **Lilith:** “They say it's a project. I think they just wanted me to stay a little longer.”
 
 I still want you to get the game and support its creators. This companion prepares its character assets from **your own installed copy**. Their character work is theirs; the added desktop behavior is my part.
 
@@ -72,150 +74,144 @@ I still want you to get the game and support its creators. This companion prepar
 
 ## Current status
 
-**Version 1.0.3 — Windows x64.** [Download Lilith Setup](https://github.com/nuttyuwu/lilith-desktop/releases/latest). Executables are release attachments, not files in the source repository.
+**Version 2.0.0, Windows x64.** [Download Lilith 2 Setup](https://github.com/khongorlol/lilith-desktop/releases/latest). Executables are release attachments, not files in the source repository.
 
-This release brings the compact controls, glass-style text input, sparkle tuck/return, original game dialogue and voice timing, and separate everyday/Claude chat contexts. AI-generated speech is paused; local text chat is optional.
+2.0 is a native rewrite (Rust, Direct3D 11) of the 1.0.3 Electron app with the same character, voice and behaviour. Measured idle on the same PC (Ryzen 7 7800X3D, Radeon RX 9070, 2 runs each):
 
-I've checked the source app on my Windows laptop. Clean-machine setup, sleep/wake, multiple monitors, and the exact screenshot-overlay case still need broader testing. See the [changelog](CHANGELOG.md) and [validation record](docs/RELEASE.md) for what was actually checked. The Windows downloads are unsigned.
+| | 1.0.3 (Electron) | 2.0 (Rust) |
+|---|---|---|
+| Memory (private) | 735 MB in 7 processes | 115 MB in 1 process |
+| Window on screen after launch | 1.1-1.5 s | 0.13 s |
+| Install size | 430 MB | 47 MB |
+| GPU memory | 232 MB | 66 MB |
+| Drag lag behind the cursor | 15 px | 2 px |
+| CPU (one core) | 9-15 % at 60 fps | about 6 % at 60 fps, more at 120-200 fps |
+
+New in 2.0:
+
+- **Scroll wheel over her:** her voice volume. **Ctrl + wheel:** her size, scaled smoothly on the GPU with her feet kept in place. Both show in a small pill above her head.
+- **Claude Code Drive mode:** talk to Claude through her (`/cc ...` in her chat, or `Ctrl+Alt+K`). Claude's actions drive her animations, every permission is asked on a card, and she sums up each turn.
+- **Frame rate:** tray, then Settings, then Frame rate: 60, 120, 144 or 200 fps (144 by default). 60 uses the least CPU.
+- **Talk menu that stays out of her way:** compact topic chips, at most three rows above her head; scroll the wheel over the bubble for the rest.
+- **Animation debugger:** tray, then Demo, then Animation debugger. Steps through every animation by name (Prev, Next, Replay, Auto-play), or jump to any one.
+- One small install, no Node.js needed for Claude hooks, and 1.0.x settings are taken over on first start (1.0.x itself is left alone).
+
+The Windows downloads are unsigned. See the [changelog](CHANGELOG.md) for what was checked.
 
 ## Requirements
 
-- Windows x64. Windows 11 is the platform used for the recorded manual session; other Windows versions have not been verified for this candidate.
-- Your own installed copy of *The NOexistenceN of Lilith* for first-time asset preparation. Install the game before setting up this companion. After preparation, Lilith reuses the extracted assets in `%USERPROFILE%\LilithRip`; normal use does not require another extraction or the original game files.
-- No separate Python installation is needed for the Windows executables: the extraction tool and its dependencies are included. Python 3.12 is a build-from-source prerequisite only.
-- About 1–2 GB for extracted game data, in addition to the app and any optional Ollama models. Size and duration vary with the game version.
-- Optional: Spotify desktop for music controls; Ollama with a downloaded chat model for generated replies; Claude Code and Node.js on PATH for coding activity reactions.
+- Windows 10 or 11, x64, with a Direct3D 11 GPU.
+- Your own installed copy of *The NOexistenceN of Lilith* for the one-time asset preparation. Lilith reads the model, voices and dialogue from it into `%USERPROFILE%\LilithRip` and reuses them afterwards. The setup includes the extraction tool, so no Python is needed.
+- About 1-2 GB for the extracted game data.
+- macOS and Linux (preview, built from source; see below): macOS 11+ (Metal), or Linux with an X11 session or XWayland and Vulkan or OpenGL drivers. Python 3 runs the one-time extraction there (it installs UnityPy with pip if missing) and the data goes to `~/LilithRip`. You can also copy `LilithRip` over from a Windows PC.
+- Optional: Spotify desktop for music controls; Ollama with a chat model for conversation; Claude Code for coding reactions and Drive mode.
 
-The animated model, textures, voices, and dialogue are extracted from the player's installed game once, then loaded from the extracted asset folder. These assets are not bundled in the current executables or downloaded from this project. The current local build also contains a face icon copied from the game; permission to redistribute that artwork has not been established. Do not treat the local build as cleared for public redistribution.
+The model, textures, voices and dialogue are never bundled or downloaded by this project: they come from your copy of the game. The app icon is original art, not taken from the game.
 
 ## Install, update, or uninstall
 
-Download the current [Windows release](https://github.com/nuttyuwu/lilith-desktop/releases/latest). The Windows binaries are unsigned.
-
 | File | Use |
 |---|---|
-| `Lilith.Setup.<version>.exe` | Install Lilith with Desktop and Start Menu shortcuts. Current-user installation is the manually checked option. |
+| `Lilith.2.Setup.<version>.exe` | Installs Lilith 2 for the current user, with Desktop and Start Menu shortcuts. |
 
-**One download: Lilith Setup.** Setup installs `Lilith.exe` on your PC; there is no separate portable download.
+- **Install:** run the setup. It installs to `%LOCALAPPDATA%\Programs\Lilith 2` and can run next to 1.0.x.
+- **Update:** tray, then **Check for updates**. It finds the latest stable GitHub release, verifies its SHA-256 and installs it. Settings and game assets stay.
+- **Uninstall:** Windows Settings, then Apps, then Lilith 2. The app, shortcuts and its Claude hook are removed; settings (`%LOCALAPPDATA%\LilithRust`) and extracted assets (`%USERPROFILE%\LilithRip`) are kept for a reinstall.
 
-- **Install:** open setup and choose Next.
-- **Update:** reopen setup and press **Update from GitHub**. It checks the latest stable release, downloads its setup, verifies the SHA-256, and asks before installing. Your settings and game assets stay in place.
-- **Uninstall:** reopen setup and press **Uninstall Lilith**, or use Windows Settings → Apps → Installed apps → Lilith → Uninstall. The app and shortcuts are removed; settings and extracted game assets are kept for reinstalling.
-
-The locally built executables are unsigned. Publisher signing has not been configured.
-
-For a fresh setup, install *The NOexistenceN of Lilith* through Steam, then launch this companion to prepare the assets from your copy. If the game cannot be found, setup offers to find it on Steam or lets you choose its installed folder. Preparation cannot continue without the game files.
-
-Lilith checks for the required extracted assets at startup. If they are already present, she can run without the original game files or another extraction. Keep the extracted asset folder: the app uses it on every launch.
-
-If required extracted files are missing, Lilith asks to prepare them from your installed game. It looks in Steam libraries; if it cannot find the game, choose the folder containing `Lilith_Data`. Preparation runs the included extraction tool without installing Python or downloading dependencies. Click Start once to begin; Lilith opens when preparation finishes. If you open Steam from setup, click Check again after the game finishes installing; there is no need to restart Lilith. Extracted files go into `%USERPROFILE%\LilithRip` by default.
-
-If an instance is already running, launching again brings that instance back into view. Use the tray menu to quit before testing a different build.
+On first start Lilith looks for the game in your Steam libraries. If it cannot find it, choose the folder that contains `Lilith_Data`. Preparation takes a few minutes, once.
 
 ## Controls
 
 | Action | Control |
 |---|---|
-| Open the app menu | Right-click Lilith's system-tray icon; it may be in the hidden-icons area. |
-| Tuck or bring her back | `Ctrl+Alt+C` |
-| Open chat and conversation topics | `Ctrl+Alt+L`, or tray → Talk |
-| Move her | Drag the character, then release. |
-| Change outfit, size, screen, voice, or language | Tray → Settings, or the outfit items in the tray menu |
-| Recenter her | Tray → Settings → Reset position |
-| Play a demonstration | Tray → Demo |
-| Exit | Tray → Quit |
-
-The tray also controls app awareness, fullscreen hiding, day/night behavior, chatter frequency, and whether she stays on top. Audio, the full animation reel, and other unobserved behavior remain NOT TESTED; see the release notes for the exact coverage.
+| App menu | Right-click the tray icon (it may be under the hidden-icons arrow). |
+| Quick toolbar (Claude, GPT, music) | Right-click Lilith. |
+| Move her | Drag her and let go: she falls onto the window title bar below, or the floor. |
+| Voice volume | Mouse wheel over her. |
+| Size | Ctrl + mouse wheel over her, or tray, then Settings, then Size. |
+| More topics in her talk menu | Mouse wheel over her speech bubble. |
+| Frame rate | Tray, then Settings, then Frame rate (60 / 120 / 144 / 200). |
+| Tuck her away / bring her back | `Ctrl+Alt+C` |
+| Chat | `Ctrl+Alt+L`, or tray, then Talk |
+| Claude Code Drive mode | `Ctrl+Alt+K`, or type `/cc` and your request in her chat. |
+| Outfit, screen, voice, language, quality, chatter | Tray, then Settings |
+| Demo | Tray, then Demo (a one-minute tour, every animation, or the animation debugger) |
 
 ## Give Lilith a chat model
 
-The model used with this project is **Llama 3.2 (`llama3.2:latest`) through Ollama**. The game provides Lilith's existing voice clips and reactions; the local language model lets her generate new chat replies.
+Chat runs locally through **Ollama with Llama 3.2** (`llama3.2:latest`). Her voice lines come from the game; the model only writes new text replies.
 
-1. [Download Ollama for Windows](https://ollama.com/download/windows), install it, and open it.
-2. Open PowerShell and download the model:
+1. [Download Ollama for Windows](https://ollama.com/download/windows), install it and open it.
+2. In PowerShell: `ollama pull llama3.2:latest`
+3. Talk to her with **Ctrl+Alt+L**.
 
-   ```powershell
-   ollama pull llama3.2:latest
-   ```
+If Ollama is missing or has no model, her bubble says so and offers the setup steps. `LILITH_MODEL` picks another installed model, `LILITH_OLLAMA` another endpoint. Everything else works without a model.
 
-3. Wait for the download to finish, then talk to Lilith with **Ctrl+Alt+L**. If she is already running, try chatting again; reinstalling Lilith is unnecessary.
+## Claude Code
 
-[Model download page and details](https://ollama.com/library/llama3.2). The default model currently has 3 billion parameters and a download of about 2 GB. The model download needs internet access; once installed, chat uses the local Ollama service by default.
+**Hooks (watching):** tray, then Settings, then Claude hook adds a hook to `~/.claude/settings.json` (backed up once as `settings.json.lilith-bak`). Lilith then reacts to prompts, edits, commands and notifications, and when Claude finishes she sums up its reply in one line; click her bubble to read the whole reply. The hook is a small native program (`lilith-hook.exe`) that trims each event before it reaches her on `127.0.0.1:47824`.
 
-At launch, Lilith checks whether her chat backend and a model are available. If Ollama is unavailable, her speech bubble offers this setup guide. If Ollama is running without a chat model, she says, “In order for me to chat with you, please install the Llama 3.2 model,” and clicking the bubble copies the download command. This is an on-screen setup message, not newly synthesized voice audio.
+**Drive (talking to Claude through her):** `Ctrl+Alt+K` or `/cc ...` starts Claude Code in the folder you pick (tray, then Claude). She animates what Claude does, asks you on a card before any tool runs (2 minutes without an answer is a no), shows Claude's raw output in the Claude panel and narrates each turn. Claude also gets a few tools of hers (say, emote, ask, notify). Nothing is approved on its own.
 
-If Ollama is already installed but stopped, open it or try chatting so Lilith can attempt to start it. For a custom `LILITH_OLLAMA` endpoint, make sure that server is reachable and has the model installed. `LILITH_MODEL` can select another installed model; otherwise Lilith prefers an installed model named Lilith, then `llama3.2:latest`, then another non-embedding model. Basic pet animations and recorded reactions still work without a language model.
+## Voice
 
-## Quick controls
+Lilith speaks with the original Japanese or Chinese recordings from your copy of the game (tray, then Settings, then Voice). AI-generated speech is off, as in 1.0.3.
 
-Right-click Lilith for the compact dark toolbar: **Claude**, **GPT**, **Previous song**, **Play / pause**, and **Next song**. All other options are in her system-tray menu, including chat, outfits, tuck, voice settings, and Quit. **Ctrl+Alt+L** still opens chat; Escape or another right-click dismisses the quick menu.
+## Local data and privacy
 
-## Voice: original game recordings
-
-AI-generated speech is disabled for now, including English voice selection and auditions. Lilith uses the original Chinese or Japanese recordings extracted from your copy of the game. Choose the game voice in tray Settings; text chat still works without synthesized speech.
-
-The experimental local Qwen implementation and downloaded models are retained for future work, but no speech worker starts. Morning greetings use the game's dialogue during 06:00–09:00; the first later morning touch offers the game's going-out conversation once per day. This touch mapping is a desktop adaptation using the original dialogue and reply choices. Dialogue chains wait for each recording to finish, and head pats no longer schedule an extra random flirt line.
-
-## Optional integrations and local data
-
-| Location or service | What it is used for |
+| Location or service | Used for |
 |---|---|
-| `%APPDATA%\lilith-pet\` | Settings and profile answers, day/activity records, Electron local storage, and the stable Claude hook scripts. |
-| `%USERPROFILE%\LilithRip\` | Extracted model, images, dialogue, voices, sound effects, and the rotating `lilith-pet.log`. |
-| `%USERPROFILE%\.claude\settings.json` | Claude Code hook registration. An existing file is backed up as `settings.json.lilith-bak` before the first write. |
-| `127.0.0.1:47824` | Default local Claude event receiver. |
-| `http://127.0.0.1:11434` | Default Ollama endpoint. |
+| `%LOCALAPPDATA%\LilithRust\` | Settings, profile answers, her memory and mood, your day records, `lilith.log`. |
+| `%USERPROFILE%\LilithRip\` | Extracted model, images, dialogue, voices and sound effects. |
+| `%USERPROFILE%\.claude\settings.json` | The Claude hook, only when you turn it on. |
+| `127.0.0.1:47824` | Local Claude event receiver (`LILITH_PORT` changes it). |
+| `http://127.0.0.1:11434` | Ollama. |
 
-**Ollama:** chat sends the conversation and persona context to the configured endpoint. Claude completion summaries can also be sent there. A stopped local Ollama service may be started when you use chat. Changing `LILITH_OLLAMA` to another host sends that content to that host; the default loopback address is not a guarantee for a customized configuration.
+Chat sends your conversation and her persona to the Ollama endpoint; with Claude hooks on, Claude's last reply is sent there too for her summary. Hook events can contain prompts, paths and commands and stay on your PC. App awareness reads the foreground app's name and window title locally (tray switch to turn it off). Review a copied log before sharing it.
 
-**Claude Code:** the tray's Claude hook preference persists across launches. Hook events can include prompts, paths, command descriptions, and Claude's last reply. The Node hook trims events before sending them to the local receiver; Node.js on PATH is required, and a missing Node executable is reported instead of falling back to an untrimmed request. Hook scripts are stored under the app's user-data directory so app updates do not remove them. Registration replaces legacy Lilith hook entries and passes the configured `LILITH_PORT` to the hook command. `LILITH_NO_HOOK=1` prevents automatic registration on that launch. Candidate runtime verification is recorded separately in [Release preparation](docs/RELEASE.md).
+## How 2.0 is built
 
-**App awareness:** the Windows watcher reads foreground application information and window titles locally to classify activity and recognize private contexts. Day records use app names and times. The app-awareness switch disables those comments and recording of the current app name. Do not publish raw settings, copied logs, screenshots, extracted data, or hook backups: they may contain personal information.
+1.0.3 was an Electron app: a Chromium renderer drawing her with PixiJS, a Node main process, and PowerShell helpers for Spotify and window watching, talking over IPC. 2.0 is one native process written in Rust:
 
-The installer retains app data on uninstall. Quit Lilith and make your own backup before changing or removing saved data. 
+| Crate | What it does |
+|---|---|
+| `lilith-app` | The app (`lilith-rs`): transparent click-through window, Spine rendering on Direct3D 11 + DirectComposition (wgpu on macOS/Linux), drag and gravity, speech bubble, toolbar, tray, chat box, cards, setup, audio, music, Claude Drive. |
+| `lilith-life` | Her behaviour data: the game's dialogue graph, voice lines, moods, time-of-day rules, translations. |
+| `lilith-core` | Settings and 1.0.x migration, profile, Claude hook installer and receiver, app awareness, day records, chat prompts, crash/startup stability. |
+| `lilith-cc` | Claude Code Drive bridge: runs `claude -p` with stream-json, typed events, permission answers. |
+| `lilith-hook` | The small native Claude hook (`lilith-hook.exe`) that forwards a trimmed event to `127.0.0.1:47824`. Replaces the Node script. |
+
+Inside `lilith-app` a UI thread owns the windows and input, and a render thread runs her animation, behaviour and drawing; they share a few atomics and queues instead of IPC. `docs/ipc.md` maps every 1.0.3 IPC channel to its 2.0 owner, and `docs/RUST_MIGRATION_PLAN.md` is the plan the rewrite followed.
 
 ## Build from source
 
-Use Windows with Node.js, npm, and Python 3.12 (including the Windows `py` launcher). Release builds create an isolated build environment and bundle Python, UnityPy, and their runtime dependencies; end users do not install them. The pinned dependency list is in `scripts/extractor-requirements.txt`. Electron `45.2.1` and electron-builder `26.18.0` are pinned in `lilith-pet/package-lock.json`. The manual GitHub build workflow uses Node.js 24.
+Rust (stable) with the `x86_64-pc-windows-gnu` target, on Windows or cross-compiled from Linux with MinGW:
 
 ```bash
-cd lilith-pet
-npm ci
-npm start
+cargo build --release --target x86_64-pc-windows-gnu -p lilith-app -p lilith-hook
+cargo test -p lilith-core -p lilith-life -p lilith-cc
 ```
 
-Prepare a local release candidate:
+macOS and Linux (preview): `cargo build --release -p lilith-app -p lilith-hook` on the machine itself. `scripts/package-linux.sh` makes a tarball (`bin/`, `share/` with a `.desktop` entry), `scripts/package-macos.sh` makes an ad-hoc signed `Lilith.app` (menu bar only, no Dock icon). Linux build packages on Debian/Ubuntu: `libx11-dev libxkbcommon-x11-0 libgtk-3-dev libayatana-appindicator3-dev`. Differences from Windows: the bar, level pill, chat box and cards draw inside her window, the Claude panel is a text file opened in your editor, and audio plays through `afplay` / `pw-play` / `paplay` / `aplay`. `lilith-rs --headless-test out.png` checks the GPU path without the game files; `--window-test` opens the real window for 8 s.
 
-```bash
-cd lilith-pet
-npm run release:prepare
-```
+Test aids on every platform: `--act tour|reel|debug|setup|chair|sleep|sit|lie|tuck` starts that scene, and the log (`lilith.log`) prints fps, worst frame and memory every 10 s. Tests that need the game files: `LILITH_RIP=<rip folder> cargo test -p lilith-app -- --ignored --test-threads=1`.
 
-This command rebuilds both x64 executables with publishing disabled, checks the packaged runtime and source against the pinned inputs, and assembles an allowlisted source archive, manifests, release notes, and SHA-256 checksums under `release/v<package-version>/`. The build outputs also remain in `lilith-pet/dist/`. Building downloads Electron and packaging tools if they are not cached. The command does not upload anything; a successful build does not replace the manual checks in [Release preparation](docs/RELEASE.md).
-
-Use the candidate's `SHA256SUMS.txt` and `BUILD_INFO.json` for exact artifact hashes and build information. The GitHub Actions workflow runs only when manually dispatched. It saves a candidate artifact for review and does not publish a GitHub release or run the automated test suite.
-
-For DevTools, launch from Git Bash with:
-
-```bash
-LILITH_DEBUG=1 npm start
-```
+The installer is built with NSIS: `makensis -DVERSION=2.0.0 -DEXE=<lilith-rs.exe> -DHOOK=<lilith-hook.exe> -DEXTRACTOR=<extractor dir> -DOUT=<setup.exe> installer/lilith-rs.nsi`. The extractor is a PyInstaller build of `extract_lilith.py` (`scripts/build-extractor.py`, on Windows with Python 3.12). The 1.0.x Electron source stays in `lilith-pet/`.
 
 | Environment variable | Purpose |
 |---|---|
 | `LILITH_GAME` | Installed game folder containing `Lilith_Data`. |
-| `LILITH_RIP` | Extracted-data and log directory. |
-| `LILITH_PYTHON` | Python executable for source development; packaged builds use the bundled extractor. |
+| `LILITH_RIP` | Extracted-data directory. |
+| `LILITH_PYTHON` | Python for the extractor script when the bundled extractor is absent (source builds). |
 | `LILITH_OLLAMA` | Ollama base URL; default is loopback. |
 | `LILITH_MODEL` | Ollama model name. |
-| `LILITH_PORT` | Local Claude hook port; registration passes this value to its hook command. |
-| `LILITH_NO_HOOK` | Any nonempty value prevents automatic Claude hook registration on launch. |
+| `LILITH_PORT` | Local Claude hook port. |
 
 ## Troubleshooting and reports
 
-- **No character:** confirm the game is installed, then inspect the preparation message or log. The Windows build includes its own extraction runtime. Existing cached data can make a launch succeed without exercising first-time extraction.
+- **No character:** confirm the game is installed, then read the preparation message or `%LOCALAPPDATA%\\LilithRust\\lilith.log`.
 - **Chat has no response:** check Ollama is installed, a chat model is downloaded, and the configured endpoint is reachable. Include whether the tray shows Ollama running.
-- **Character is off-screen:** use Reset position and report the display scale, selected size, monitor arrangement, outfit, and preceding steps.
+- **Character is off-screen:** use tray, then Settings, then Reset position, and report the display scale, selected size, monitor arrangement, outfit, and preceding steps.
 - **Need diagnostics:** Tray → Copy log includes versions and recent log output. Review it for private information before sharing.
 
 For a useful issue, include the app version, setup version, Windows version, display scale, reproduction steps, expected behavior, actual behavior, and a cropped screenshot when appropriate. See [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -228,12 +224,4 @@ The project depends on Esoteric Software's Spine runtime under its [Spine Runtim
 
 ### If Lilith is silent
 
-Use **Settings → Voice → Test voice** in the tray menu. Select Japanese or Chinese if her voice is off. If there is no playback error but you hear nothing, check Windows mute, Volume mixer, and the selected output device. The game’s recorded lines have voices. Generated chat is text-only while AI speech is paused; setup notices also remain on-screen text.
-
-Right-click Lilith for the compact dark Claude/GPT and music toolbar above her head. Other commands are in the tray menu. Escape or clicking another app closes the quick menu.
-
-
-
-
-
-
+Scroll the mouse wheel up over her: the pill above her head shows her voice volume ("Voice: Off" means muted). Then check that tray, then Settings, then Voice is Japanese or Chinese, and Windows' volume mixer. Chat replies are text only.
