@@ -138,13 +138,14 @@ impl Form {
     }
 
     /// Draw it in the window (w x h px) and keep where its parts landed. head: px y of her hair's top.
-    fn draw(&mut self, ui: &mut Ui, w: f32, h: f32, dpi: f32, blink: bool) {
+    /// bottom: where the chat box's bottom may go (above the bar); cards keep their own place.
+    fn draw(&mut self, ui: &mut Ui, w: f32, h: f32, dpi: f32, blink: bool, bottom: f32) {
         let px = |v: f32| (v * dpi).round();
         let mut hit = FormHit::default();
         match &self.kind {
             FormKind::Chat => {
                 let ww = px(300.0).min(w - 8.0);
-                let (x0, y0) = ((w - ww) / 2.0, (h * 2.0 / 5.0).round());
+                let (x0, y0) = ((w - ww) / 2.0, (bottom - px(34.0)).max(px(4.0)).round());
                 let r = [x0, y0, x0 + ww, y0 + px(34.0)];
                 ui.panel(r, dpi);
                 ui.field([r[0] + px(5.0), r[1] + px(5.0), r[2] - px(5.0), r[3] - px(5.0)], dpi, &self.text, "", blink);
@@ -1058,25 +1059,28 @@ fn render_loop(s: &Shared) -> Result<bool, String> {
         let head = h as f64 / 2.0 - (top - cy) / zoom;
         // the bar and the pill: centred over her, bottom 10 px above her hair (win.rs above_head)
         let above = (head - 10.0 * dpi).max(40.0 * dpi) as f32;
-        bar = if bar_open && !pet.tucked { Some(ui.bar(w as f32 / 2.0, above, dpi as f32, None)) } else { None };
-        if let Some((label, frac, t)) = &pill {
-            let age = t.elapsed().as_secs_f32();
-            if age > 1.4 { pill = None; } else {
-                let bottom = bar.as_ref().map_or(above, |b| b.0[1] - 3.0 * dpi as f32);
-                ui.pill(w as f32 / 2.0, bottom, dpi as f32, label, *frac, (1.0 - (age - 1.2) / 0.2).clamp(0.0, 1.0));
-            }
-        }
+        // stacked upwards from her hair, 6 px apart so nothing overlaps: bar, chat box, speech bubble, volume / size pill
+        let gap = 6.0 * dpi as f32;
+        let mut stack = above;
+        bar = if bar_open && !pet.tucked { Some(ui.bar(w as f32 / 2.0, stack, dpi as f32, None)) } else { None };
+        if let Some(b) = &bar { stack = b.0[1] - gap; }
+        let chat_open = matches!(form.as_ref().map(|f| &f.kind), Some(FormKind::Chat));
+        if let Some(f) = form.as_mut() { f.draw(&mut ui, w as f32, h as f32, dpi as f32, (t0.elapsed().as_millis() / 530) % 2 == 0, stack); }
+        if chat_open { stack -= (34.0 * dpi as f32).round() + gap; }
         bubble_hit = None;
         if let Some((text, opacity)) = pet.talk.bubble() {
-            let under = bar.as_ref().map_or(f64::MAX, |b| b.0[1] as f64 - 3.0 * dpi);
-            let bottom = (head - 10.0 * dpi).min(under) as f32;
             let chips = pet.talk.chips();
             let key = chips.join("\n");
             if key != chip_key { chip_key = key; chip_scroll = 0.0; }
             let action = pet.talk.action().is_some();
-            bubble_hit = Some(ui.bubble(&ui::Bubble { text, bottom, opacity, dpi: dpi as f32, chips: &chips, action, scroll: chip_scroll }));
+            let hit = ui.bubble(&ui::Bubble { text, bottom: stack, opacity, dpi: dpi as f32, chips: &chips, action, scroll: chip_scroll });
+            stack = hit.rect[1] - gap;
+            bubble_hit = Some(hit);
         }
-        if let Some(f) = form.as_mut() { f.draw(&mut ui, w as f32, h as f32, dpi as f32, (t0.elapsed().as_millis() / 530) % 2 == 0); }
+        if let Some((label, frac, t)) = &pill {
+            let age = t.elapsed().as_secs_f32();
+            if age > 1.4 { pill = None; } else { ui.pill(w as f32 / 2.0, stack, dpi as f32, label, *frac, (1.0 - (age - 1.2) / 0.2).clamp(0.0, 1.0)); }
+        }
         if ui.used { gfx.overlay(ui.premultiplied(), w, h)?; }
         gfx.present()?;
         if let Some((x, y, ww, wh)) = move_at_present.take() {
