@@ -690,6 +690,8 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let mut normal_rect: Option<RECT> = None;   // the standing window while a wide pose (sofa, bed) is framed
     let mut act_tuck_at = std::env::args().collect::<Vec<_>>().windows(2).any(|a| a[0] == "--act" && a[1] == "tuck").then(Instant::now);
     let mut desk_check = Some(Instant::now());   // setup.js: 15 s in, did your desktop change a lot?
+    crate::menu::FPS.store(crate::menu::fps_of(&crate::menu::get()), SeqCst);
+    let mut next_frame = std::time::Instant::now();   // frame-rate cap: when the next frame may start
     let mut bubble_hit: Option<crate::gfx::BubbleHit> = None;   // last frame's bubble and chips, window px
     let (mut chip_scroll, mut chip_key) = (0.0f32, String::new());   // the chip list's scroll, and the chips it is for
     let mut skip_up = false;   // a press on the bubble: its release isn't hers either
@@ -1425,6 +1427,12 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             // Moved before the frame, DWM showed the old frame in the new rect (she vanished for 2 refreshes at 144 fps).
             unsafe { let _ = SetWindowPos(hwnd, None, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE); }
         }
+        // frame-rate cap (tray Settings > Frame rate): absolute deadlines keep the average exact; Present's vsync
+        // wait lands each frame on the next refresh. 2 ms early so that wait, not the sleep, decides the refresh.
+        let period = std::time::Duration::from_secs_f64(1.0 / crate::menu::FPS.load(SeqCst).max(1) as f64);
+        let now = std::time::Instant::now();
+        next_frame = if now > next_frame + period { now } else { next_frame + period };   // fell behind: no catch-up burst
+        if let Some(wait) = next_frame.checked_duration_since(now).and_then(|d| d.checked_sub(std::time::Duration::from_millis(2))) { std::thread::sleep(wait); }
 
         frames += 1;
         if stat_t.elapsed().as_secs() >= 10 {

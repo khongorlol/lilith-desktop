@@ -100,9 +100,14 @@ const ID_QUALITY: usize = 400;
 const ID_VOICE: usize = 500;
 const ID_CHATTER: usize = 600;
 const ID_LANG: usize = 700;
+const ID_FPS: usize = 800;       // + index into FPS_CHOICES
 
 const FLAGS: [(&str, &str); 6] = [("listen", "m.listen"), ("dayCycle", "m.day"), ("clockClothes", "m.clockClothes"), ("appAware", "m.appAware"), ("hideFullscreen", "m.hideFull"), ("alwaysOnTop", "m.top")];
 const QUALITIES: [&str; 3] = ["auto", "high", "low"];
+const FPS_CHOICES: [u32; 4] = [60, 120, 144, 200];
+/// Settings "fps": her frame-rate cap (the render thread reads FPS). 144 when missing or not one of the choices.
+pub static FPS: AtomicU32 = AtomicU32::new(144);
+pub fn fps_of(s: &Settings) -> u32 { s.get("fps").and_then(|v| v.as_u64()).map(|v| v as u32).filter(|v| FPS_CHOICES.contains(v)).unwrap_or(144) }
 const VOICES: [&str; 3] = ["jp", "cn", "off"];
 const CHATTERS: [&str; 3] = ["chatty", "normal", "quiet"];
 
@@ -188,6 +193,9 @@ pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, driving: bool, screens: &[S
         let q = CreatePopupMenu().unwrap();
         for (i, v) in QUALITIES.iter().enumerate() { item(q, ID_QUALITY + i, &tr(&format!("q.{v}")), str_of(&s, "quality") == *v, true); }
         let _ = AppendMenuW(set_m, MF_POPUP, q.0 as usize, &HSTRING::from(tr("m.quality")));
+        let fps = CreatePopupMenu().unwrap();
+        for (i, v) in FPS_CHOICES.iter().enumerate() { item(fps, ID_FPS + i, &format!("{v} fps"), fps_of(&s) == *v, true); }
+        let _ = AppendMenuW(set_m, MF_POPUP, fps.0 as usize, &HSTRING::from("Frame rate"));
 
         for (i, (k, label)) in FLAGS.iter().enumerate() { item(set_m, ID_FLAG + i, &tr(label), flag(&s, k), false); }
         let ch = CreatePopupMenu().unwrap();
@@ -250,6 +258,7 @@ fn pick(cmd: usize, s: &Settings) -> Pick {
         c if (ID_QUALITY..ID_QUALITY + 3).contains(&c) => { set("quality", QUALITIES[c - ID_QUALITY].into()); Pick::Reload }
         c if (ID_VOICE..ID_VOICE + 3).contains(&c) => { set("voice", VOICES[c - ID_VOICE].into()); Pick::None }
         c if (ID_CHATTER..ID_CHATTER + 3).contains(&c) => { set("chatter", CHATTERS[c - ID_CHATTER].into()); Pick::None }
+        c if (ID_FPS..ID_FPS + FPS_CHOICES.len()).contains(&c) => { let v = FPS_CHOICES[c - ID_FPS]; set("fps", v.into()); FPS.store(v, SeqCst); Pick::None }
         c if (ID_LANG..ID_LANG + cfg::LANGS.len()).contains(&c) => { set("lang", cfg::LANGS[c - ID_LANG].0.into()); Pick::None }
         _ => Pick::None,
     }
@@ -270,4 +279,18 @@ pub fn add_tray(hwnd: HWND) {
 pub fn remove_tray(hwnd: HWND) {
     let nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
     unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &nid); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fps_setting() {
+        let mut s = cfg::defaults();
+        assert_eq!(fps_of(&s), 144);
+        s.insert("fps".into(), 60.into());
+        assert_eq!(fps_of(&s), 60);
+        s.insert("fps".into(), 75.into());
+        assert_eq!(fps_of(&s), 144);
+    }
 }
