@@ -7,7 +7,15 @@ use std::sync::LazyLock;
 pub const GAME_DIR: &str = "The NOexistenceN of Lilith";
 pub const RIP_NEEDS: [&str; 5] = ["spine/Lilith.skel", "spine/Lilith.atlas", "spine/Lilith.png", "spine/Lilith_31.png", "dialogue/corpus.jsonl"];
 
-pub fn is_game(dir: &Path) -> bool { dir.join("Lilith_Data").join("resources.assets").exists() }
+/// The game's Unity data folder under an install: Lilith_Data on Windows/Proton, Lilith.app/Contents/Resources/Data
+/// in the native macOS build (Steam installs that one on a Mac). Also takes the .app or the data folder itself.
+pub fn game_data(dir: &Path) -> Option<PathBuf> {
+    [dir.join("Lilith_Data"), dir.join("Lilith.app").join("Contents").join("Resources").join("Data"),
+     dir.join("Contents").join("Resources").join("Data"), dir.to_path_buf()]
+        .into_iter().find(|d| d.join("resources.assets").is_file())
+}
+
+pub fn is_game(dir: &Path) -> bool { game_data(dir).is_some() }
 
 /// Steam's libraryfolders.vdf: every library ("path" "D:\\SteamLibrary").
 pub fn library_paths(vdf: &str) -> Vec<String> {
@@ -79,6 +87,14 @@ mod tests {
         assert_eq!(find_game(Some(game), None, &[]).as_deref(), Some(game));
         assert_eq!(find_game(None, Some(game), &[]).as_deref(), Some(game));
         assert_eq!(rip_missing(&tmp), RIP_NEEDS);
+        let mac_steam = tmp.join("mac").join("Steam");
+        let mac = mac_steam.join("steamapps").join("common").join(GAME_DIR);
+        let mac_data = mac.join("Lilith.app").join("Contents").join("Resources").join("Data");
+        std::fs::create_dir_all(&mac_data).unwrap();
+        std::fs::write(mac_data.join("resources.assets"), "").unwrap();
+        assert_eq!(find_game(None, None, std::slice::from_ref(&mac_steam)).as_deref(), Some(mac.as_path()), "macOS Steam layout");
+        assert_eq!(game_data(&mac).as_deref(), Some(mac.join("Lilith.app/Contents/Resources/Data").as_path()));
+        assert!(is_game(&mac.join("Lilith.app")) && is_game(&mac.join("Lilith.app/Contents/Resources/Data")));
         std::fs::remove_dir_all(tmp).unwrap();
     }
 }

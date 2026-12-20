@@ -53,6 +53,8 @@ fn local_hour() -> u32 { use chrono::Timelike; chrono::Local::now().hour() }
 
 /// main.js desk: how many things are on your desktop, for her first comment. Only the count.
 fn desk_count() -> Option<usize> {
+    // macOS guards ~/Desktop behind a privacy prompt, and read_dir waits on it with her not yet drawn: skip it there
+    if cfg!(target_os = "macos") { return None; }
     let d = std::process::Command::new("xdg-user-dir").arg("DESKTOP").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|p| !p.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| super::home().join("Desktop"));
     let r = std::fs::read_dir(d).ok()?;
@@ -1153,13 +1155,14 @@ pub fn window_test(s: Arc<Shared>) {
         let mut gfx = Back(&s, Gfx::new(&s.instance, surface, w, h)?);
         log(&format!("window test gpu {}", gfx.info));
         let mut ui = Ui::new();
+        let dpi = super::monitors_cached().first().map_or(1.0, |m| m.scale) as f32;   // 2 on Retina
         let (t0, mut frames, mut clicks) = (Instant::now(), 0u32, 0u32);
         while t0.elapsed().as_secs() < 8 && !s.quit.load(SeqCst) {
             for e in std::mem::take(&mut *s.ev.lock().unwrap()) { if matches!(e, Ev::Down(..)) { clicks += 1; } }
             ui.begin(w, h);
             let chips = ["Yes", "No"];
-            ui.bubble(&ui::Bubble { text: "Window test: see-through window, overlay text and chips.", bottom: h as f32 / 2.0, opacity: 1.0, dpi: 1.0, chips: &chips, action: false, scroll: 0.0 });
-            ui.bar(w as f32 / 2.0, h as f32 / 2.0 + 60.0, 1.0, None);
+            ui.bubble(&ui::Bubble { text: "Window test: see-through window, overlay text and chips.", bottom: h as f32 / 2.0, opacity: 1.0, dpi, chips: &chips, action: false, scroll: 0.0 });
+            ui.bar(w as f32 / 2.0, h as f32 / 2.0 + 60.0 * dpi, dpi, None);
             gfx.overlay(ui.premultiplied(), w, h)?;
             gfx.present()?;
             frames += 1;
