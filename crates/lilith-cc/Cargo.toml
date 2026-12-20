@@ -6,5 +6,4 @@ publish.workspace = true
 description = "Claude Code Drive bridge: claude -p stream-json in/out, typed events, permission answers."
 
 [dependencies]
-serde.workspace = true
 serde_json.workspace = true

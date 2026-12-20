@@ -38,7 +38,7 @@ pub fn scale_pcm16(bytes: &[u8], vol: f32) -> Option<Vec<u8>> {
             let end = (i + 8 + n).min(out.len());
             let frames = (end - i - 8) / (2 * ch);
             let ramp = ((rate as usize * 12 / 1000).max(1)).min(frames / 2).max(1);
-            for (k, c) in out[i + 8..end].chunks_exact_mut(2).enumerate() {
+            for (k, c) in out[i + 8..end].as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let f = k / ch;
                 let g = vol * ((f.min(frames.saturating_sub(1 + f)) as f32 + 0.5) / ramp as f32).min(1.0);
                 let v = (i16::from_le_bytes([c[0], c[1]]) as f32 * g).round().clamp(-32768.0, 32767.0) as i16;

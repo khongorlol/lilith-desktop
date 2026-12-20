@@ -1122,7 +1122,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 grow = Some((hv, v, tw, th));
                 size_from.get_or_insert(h);
                 let feet = (s.win_x.load(SeqCst) as f64 + w as f64 / 2.0, (s.win_y.load(SeqCst) + h as i32) as f64);
-                grow_stats = Some(grow_stats.map_or((feet, 0.0, 0.0, 0), |g| g));
+                grow_stats = Some(grow_stats.unwrap_or((feet, 0.0, 0.0, 0)));
                 rig.vis = hv / h as f64;
                 let want_tex = rig::texture_scale(th as f64, QUALITY.load(SeqCst));
                 if want_tex != scale_tex {   // new texture detail decodes while she scales; old pages show until each arrives

@@ -171,8 +171,7 @@ impl Graph {
             if rule.is_none() && follow_up && !m.flag("sick").is_some_and(|t| x.clock.ms - t < 7 * DAY) { return false; }
         }
         let flirty = ["flirt", "blush", "hug_ask", "soft_wish"];
-        if !x.adult && ACT.get(n.act as usize).is_some_and(|a| flirty.contains(a)) { return false; }
-        true
+        x.adult || !ACT.get(n.act as usize).is_some_and(|a| flirty.contains(a))
     }
 
     fn pick(&self, mut list: Vec<&Node>, m: &Memory, x: &Ctx, rng: &mut crate::Rng) -> Option<i64> {

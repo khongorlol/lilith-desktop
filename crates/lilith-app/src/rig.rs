@@ -614,7 +614,7 @@ impl Rig {
                     }
                     _ => 0,
                 };
-                for p in v[..n].chunks_exact(2) { x0 = x0.min(p[0]); y0 = y0.min(p[1]); x1 = x1.max(p[0]); y1 = y1.max(p[1]); }
+                for p in v[..n].as_chunks::<2>().0 { x0 = x0.min(p[0]); y0 = y0.min(p[1]); x1 = x1.max(p[0]); y1 = y1.max(p[1]); }
             }
         }
         (x0 < x1).then_some([x0, y0, x1 - x0, y1 - y0])
@@ -699,7 +699,7 @@ pub fn hit(rs: &[SkeletonCombinedRenderable], pages: &[Option<Page>], px: f32, p
     for r in rs.iter().rev() {
         let Some(obj) = r.attachment_renderer_object else { continue };
         let Some(Some(page)) = pages.get(unsafe { *(obj as *const usize) }) else { continue };
-        for t in r.indices.chunks_exact(3) {
+        for t in r.indices.as_chunks::<3>().0 {
             let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
             let (p0, p1, p2) = (r.vertices[a], r.vertices[b], r.vertices[c]);
             let d = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);

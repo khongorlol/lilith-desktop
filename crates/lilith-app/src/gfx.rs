@@ -219,7 +219,7 @@ impl Gfx {
 
     /// Upload premultiplied RGBA (converted to BGRA in place) with a full mip chain generated on the GPU.
     pub fn set_texture(&mut self, slot: usize, w: u32, h: u32, rgba: &mut [u8]) -> Result<()> {
-        for p in rgba.chunks_exact_mut(4) { p.swap(0, 2); }
+        for p in rgba.as_chunks_mut::<4>().0 { p.swap(0, 2); }
         let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 0, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32, CPUAccessFlags: 0, MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32 };
         let mut tex = None;
@@ -492,7 +492,7 @@ impl Gfx {
             let mut px = Vec::with_capacity((w * h * 4) as usize);
             for y in 0..h as usize {
                 let row = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), w as usize * 4);
-                for p in row.chunks_exact(4) {
+                for p in row.as_chunks::<4>().0 {
                     let a = p[3] as f32 / 255.0;
                     let un = |c: u8| if a > 0.0 { (c as f32 / a).min(255.0) as u8 } else { 0 };
                     px.extend([un(p[2]), un(p[1]), un(p[0]), p[3]]);
