@@ -58,6 +58,8 @@ struct Shared {
 }
 
 static QUALITY: AtomicI32 = AtomicI32::new(0);
+static BUBBLE_HOVER: AtomicBool = AtomicBool::new(false);   // cursor over a bubble whose chip list scrolls
+static BUBBLE_WHEEL: AtomicI32 = AtomicI32::new(0);   // wheel notches for that list, taken by the render thread
 static SHARED: std::sync::OnceLock<Arc<Shared>> = std::sync::OnceLock::new();
 fn shared() -> &'static Arc<Shared> { SHARED.get().unwrap() }
 
@@ -407,7 +409,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let acc = WHEEL.get() + (wp.0 >> 16) as u16 as i16 as i32;
             let notches = acc / 120;
             WHEEL.set(acc % 120);
-            if notches != 0 && !s.tucked.load(SeqCst) { wheel(hwnd, notches, wp.0 & 0x0008 != 0); }
+            if notches != 0 && BUBBLE_HOVER.load(SeqCst) { BUBBLE_WHEEL.fetch_add(notches, SeqCst); }
+            else if notches != 0 && !s.tucked.load(SeqCst) { wheel(hwnd, notches, wp.0 & 0x0008 != 0); }
             LRESULT(0)
         }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_TUCK => { s.input.lock().unwrap().push(pet::Input::Sys("tuck")); LRESULT(0) }
@@ -589,7 +592,7 @@ pub fn run() -> std::result::Result<(), String> {
     log(&format!("start {}x{} at {},{} scale {scale}", w, h, bounds.left, bounds.top));
     crate::menu::add_tray(hwnd);
     if let Some(t) = arg("--chat") { s.chat_in.lock().unwrap().push(t); }   // test aid: one chat line at start, as if typed
-    match arg("--act").as_deref() { Some("chair") => s.input.lock().unwrap().push(pet::Input::Sys("act-chair")), Some("sleep") => s.input.lock().unwrap().push(pet::Input::Sys("act-sleep")), Some("lie") => s.input.lock().unwrap().push(pet::Input::Sys("act-lie")), Some("sit") => s.input.lock().unwrap().push(pet::Input::Sys("act-sit")), Some("tour") => s.input.lock().unwrap().push(pet::Input::Sys("demo-tour")), Some("reel") => s.input.lock().unwrap().push(pet::Input::Sys("demo-reel")),  _ => {} }   // test aid
+    match arg("--act").as_deref() { Some("chair") => s.input.lock().unwrap().push(pet::Input::Sys("act-chair")), Some("sleep") => s.input.lock().unwrap().push(pet::Input::Sys("act-sleep")), Some("lie") => s.input.lock().unwrap().push(pet::Input::Sys("act-lie")), Some("sit") => s.input.lock().unwrap().push(pet::Input::Sys("act-sit")), Some("tour") => s.input.lock().unwrap().push(pet::Input::Sys("demo-tour")), Some("reel") => s.input.lock().unwrap().push(pet::Input::Sys("demo-reel")), Some("debug") => s.input.lock().unwrap().push(pet::Input::Sys("demo-debug")),  _ => {} }   // test aid
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
         if RegisterHotKey(Some(hwnd), HOTKEY_TUCK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C' as u32).is_err() { log("Ctrl+Alt+C is taken by another app"); }
@@ -688,6 +691,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let mut act_tuck_at = std::env::args().collect::<Vec<_>>().windows(2).any(|a| a[0] == "--act" && a[1] == "tuck").then(Instant::now);
     let mut desk_check = Some(Instant::now());   // setup.js: 15 s in, did your desktop change a lot?
     let mut bubble_hit: Option<crate::gfx::BubbleHit> = None;   // last frame's bubble and chips, window px
+    let (mut chip_scroll, mut chip_key) = (0.0f32, String::new());   // the chip list's scroll, and the chips it is for
     let mut skip_up = false;   // a press on the bubble: its release isn't hers either
     let mut poof = 9.0f64;   // seconds since the window jumped for a new frame
     // pet.js poof sparkles: a burst over her when she vanishes for a jump (frames, sitting, tuck)
@@ -869,7 +873,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             }
             if matches!(ev, pet::Input::Up) && std::mem::take(&mut skip_up) { continue; }
             if matches!(ev, pet::Input::Sys("tuck")) { want_tuck = Some((!pet.tucked, false)); continue; }
-            if let pet::Input::Sys(k) = ev { if let Some(kind) = k.strip_prefix("demo-") { if kind == "stop" { pet.demo_stop(&mut rig) } else { pet.demo_start(&mut rig, kind == "reel") } continue; } }
+            if let pet::Input::Sys(k) = ev { if let Some(kind) = k.strip_prefix("demo-") { if kind == "stop" { pet.demo_stop(&mut rig) } else { pet.demo_start(&mut rig, kind) } continue; } }
             if pet.demo_on() && matches!(ev, pet::Input::Down(..)) { pet.demo_stop(&mut rig); continue; }   // a click on her ends the demo
             if matches!(ev, pet::Input::Sys("setup")) { if pet.tucked { want_tuck = Some((false, false)); } else { start_setup(&mut pet, &mut rig, &set); } continue; }
             if matches!(ev, pet::Input::Sys("chat-open")) { if pet.tucked { want_tuck = Some((false, false)); } else { pet.call_lilith(&mut rig); } continue; }
@@ -1358,6 +1362,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             let (lx, ly) = ((p.x - pos.0) as f64, (p.y - pos.1) as f64);
             let inside = lx >= 0.0 && ly >= 0.0 && lx < w as f64 && ly < h as f64;
             let on_bubble = bubble_hit.as_ref().is_some_and(|b| { let (x, y) = (lx as f32, ly as f32); x >= b.rect[0] && x < b.rect[2] && y >= b.rect[1] && y < b.rect[3] });
+            BUBBLE_HOVER.store(inside && on_bubble && bubble_hit.as_ref().is_some_and(|b| b.max_scroll > 0.0), SeqCst);
             let now_hover = inside && (on_bubble || {
                 let wx = cx + (lx - w as f64 / 2.0) * zoom;   // world x; a mirrored skeleton's vertices are already mirrored
                 let wy = cy - (ly - h as f64 / 2.0) * zoom;
@@ -1399,6 +1404,8 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         }
         let top = rs.iter().flat_map(|r| r.vertices.iter()).map(|v| v[1]).fold(f32::MIN, f32::max) as f64;
         s.head_y.store((h as f64 / 2.0 - (top - cy) / zoom) as i32, SeqCst);
+        let wheel_n = BUBBLE_WHEEL.swap(0, SeqCst);
+        if let Some(b) = &bubble_hit { chip_scroll = (chip_scroll - wheel_n as f32 * b.row).clamp(0.0, b.max_scroll); }
         bubble_hit = None;
         if let Some((text, opacity)) = pet.talk.bubble() {
             // bottom edge 10 px above the top of her hair (pet.js layoutUi)
@@ -1406,8 +1413,10 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             let under = if bar == i32::MAX { f64::MAX } else { (bar - s.win_y.load(SeqCst)) as f64 - 3.0 * dpi };   // above the open bar
             let bottom = (h as f64 / 2.0 - (top - cy) / zoom - 10.0 * dpi).min(under) as f32;
             let chips = pet.talk.chips();
+            let key = chips.join("\n");
+            if key != chip_key { chip_key = key; chip_scroll = 0.0; }   // a new menu starts at its top
             let action = pet.talk.action().is_some();
-            match gfx.bubble(&crate::gfx::Bubble { text, bottom, opacity, dpi: dpi as f32, chips: &chips, action }) { Ok(hit) => bubble_hit = Some(hit), Err(e) => log(&format!("bubble: {e}")) }
+            match gfx.bubble(&crate::gfx::Bubble { text, bottom, opacity, dpi: dpi as f32, chips: &chips, action, scroll: chip_scroll }) { Ok(hit) => bubble_hit = Some(hit), Err(e) => log(&format!("bubble: {e}")) }
         }
         gfx.present().map_err(|e| format!("present: {e}"))?;
         if let Some((x, y, ww, wh)) = move_at_present.take() {

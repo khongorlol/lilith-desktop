@@ -1,5 +1,7 @@
 //! Demo / showcase mode for recording (demo.js): the feature tour (~1 min) walks through what she does, the
 //! animation reel plays every animation in the rig with a caption. A click on her or "Stop demo" ends it.
+//! The animation debugger holds one animation at a time (raw name, n/total, length) with Prev / Next / Replay /
+//! Auto chips and every animation as a scrollable chip list to jump to.
 //! A child of pet: it drives the pet directly.
 use super::*;
 use std::collections::VecDeque;
@@ -21,7 +23,29 @@ enum Step {
     Reset,                            // reel: setup pose, casual, idle
 }
 
-pub struct Demo { q: VecDeque<Step>, until: f64, entry: Option<usize>, words: VecDeque<String>, word_at: f64, prev: &'static Outfit }
+pub struct Demo { q: VecDeque<Step>, until: f64, entry: Option<usize>, words: VecDeque<String>, word_at: f64, prev: &'static Outfit, dbg: Option<Dbg> }
+
+/// The debugger: every animation, the one shown, and whether it steps on by itself.
+struct Dbg { names: Vec<String>, i: usize, auto: bool }
+const DBG_CTRL: usize = 5;   // chips before the animation list: prev, next, replay, auto, close
+
+/// Every animation in debugger order: the reel's body order, then faces, then mouths.
+fn debug_names(rig: &Rig) -> Vec<String> {
+    let mut v: Vec<String> = reel(rig).into_iter().filter_map(|s| if let Step::Pose(n, ..) = s { Some(n) } else { None }).collect();
+    let all: Vec<String> = rig.data.animations().map(|a| a.name().to_owned()).collect();
+    v.extend(all.iter().filter(|n| n.starts_with("emoji_")).cloned());
+    v.extend(all.iter().filter(|n| n.starts_with("talk_")).cloned());
+    v
+}
+
+/// The steps that show animation n: body ones as the reel frames them, faces and mouths over her idle.
+fn debug_steps(n: &str, i: usize, total: usize) -> Vec<Step> {
+    let track = if n.starts_with("emoji_") { Some(T_FACE) } else if n.starts_with("talk_") { Some(T_MOUTH) } else { None };
+    match track {
+        None => vec![Step::Pose(n.to_owned(), i + 1, total)],
+        Some(t) => vec![Step::Unframe, Step::Reset, Step::Loop(n.to_owned(), 3.0, t)],
+    }
+}
 
 /// "stand_casual_shy_giggle" -> "Shy giggle"
 fn title(n: &str) -> String {
@@ -94,7 +118,9 @@ fn reel(rig: &Rig) -> Vec<Step> {
 impl Pet {
     pub fn demo_on(&self) -> bool { self.demo.is_some() }
 
-    pub fn demo_start(&mut self, rig: &mut Rig, reel_mode: bool) {
+    /// kind: "tour", "reel" or "debug" (the animation debugger).
+    pub fn demo_start(&mut self, rig: &mut Rig, kind: &str) {
+        let reel_mode = kind != "tour";
         if self.demo.is_some() { self.demo_stop(rig); }
         if self.setup.is_some() { return; }
         self.walk = None;
@@ -104,11 +130,12 @@ impl Pet {
         self.then = None;
         self.busy = true;
         self.talk.stop();
-        let mut q: VecDeque<Step> = if reel_mode { reel(rig) } else { tour() }.into();
+        let dbg = (kind == "debug").then(|| Dbg { names: debug_names(rig), i: 0, auto: false });
+        let mut q: VecDeque<Step> = match &dbg { Some(_) => VecDeque::new(), None => if reel_mode { reel(rig) } else { tour() }.into() };
         if self.tucked { q.push_front(Step::Tuck(false, 1.5)); }   // she comes out first
         if !reel_mode { rig.apply_outfit(&CASUAL); rig.ctl.animation_state.set_empty_animation(T_FACE, 0.0); }
-        self.demo = Some(Demo { q, until: 0.0, entry: None, words: VecDeque::new(), word_at: 0.0, prev: rig.outfit });
-        crate::log_line(&format!("demo {}", if reel_mode { "reel" } else { "tour" }));
+        self.demo = Some(Demo { q, until: 0.0, entry: None, words: VecDeque::new(), word_at: 0.0, prev: rig.outfit, dbg });
+        crate::log_line(&format!("demo {kind}"));
     }
 
     /// Clicked mid-demo or "Stop demo": back in what she wore before.
@@ -142,7 +169,13 @@ impl Pet {
                 if rig.current(T_BODY).is_some_and(|(c, _)| c == e) && !rig.finished(e) { break; }
                 d.entry = None;
             }
-            let Some(step) = d.q.pop_front() else { self.demo = Some(d); self.demo_stop(rig); return; };
+            if d.q.is_empty() {
+                let Some(g) = d.dbg.as_mut() else { self.demo = Some(d); self.demo_stop(rig); return; };
+                // the debugger: auto steps on (and stops at the end), otherwise the same animation plays again
+                if g.auto { g.i += 1; if g.i == g.names.len() { g.i -= 1; g.auto = false; } }
+                Self::debug_show(&mut self.talk, &mut d, rig);
+            }
+            let Some(step) = d.q.pop_front() else { break };
             match step {
                 Step::Cap(t, ms) => { self.talk.show(&t, ms); d.until = self.t + if ms > 0.0 { (ms / 1000.0).min(1.8) } else { 0.0 }; }
                 Step::Say => { self.talk.say_line(Filter::Any); }
@@ -171,7 +204,7 @@ impl Pet {
                     rig.apply_outfit(if pajama_anim(&n) { &PAJAMAS } else { &CASUAL });
                     let f = rig.bounds_of(&[n.as_str()], None);
                     if f != rig.frame { rig.frame = f; self.frame_dirty = true; }
-                    self.talk.show(&format!("{}   {i}/{total}", title(&n)), 0.0);
+                    if d.dbg.is_none() { self.talk.show(&format!("{}   {i}/{total}", title(&n)), 0.0); }
                     if rig.duration(&n) < 1.5 {
                         let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, &n, true);
                         d.until = self.t + 2.0;
@@ -191,6 +224,37 @@ impl Pet {
                 }
             }
         }
+        self.demo = Some(d);
+    }
+
+    /// Queue the debugger's current animation and put up its bubble.
+    fn debug_show(talk: &mut crate::talk::Talk, d: &mut Demo, rig: &Rig) {
+        let Some(g) = d.dbg.as_ref() else { return };
+        let n = &g.names[g.i];
+        d.q.extend(debug_steps(n, g.i, g.names.len()));
+        let mut labels: Vec<String> = ["◀ Prev", "Next ▶", "⟳ Replay", if g.auto { "⏸ Stop auto" } else { "▶ Auto-play all" }, "✕ Close"].map(str::to_owned).into();
+        labels.extend(g.names.iter().enumerate().map(|(k, m)| if k == g.i { format!("● {m}") } else { m.clone() }));
+        talk.debug_bar(&format!("Animation {}/{}: {n}  ({:.1} s)", g.i + 1, g.names.len(), rig.duration(n)), &labels);
+    }
+
+    /// A debugger chip: 0 prev, 1 next, 2 replay, 3 auto on/off, 4 close, then jump to animation k - 5.
+    pub fn debug_cmd(&mut self, rig: &mut Rig, k: usize) {
+        let Some(mut d) = self.demo.take() else { return };
+        let Some(g) = d.dbg.as_mut() else { self.demo = Some(d); return };
+        let n = g.names.len();
+        match k {
+            0 => { g.i = (g.i + n - 1) % n; g.auto = false; }
+            1 => { g.i = (g.i + 1) % n; g.auto = false; }
+            2 => {}
+            3 => g.auto = !g.auto,
+            4 => { self.demo = Some(d); self.demo_stop(rig); return; }
+            _ => { g.i = (k - DBG_CTRL).min(n - 1); g.auto = false; }
+        }
+        crate::log_line(&format!("debug anim {}", g.names[g.i]));
+        d.q.clear();
+        d.entry = None;
+        d.until = 0.0;
+        Self::debug_show(&mut self.talk, &mut d, rig);
         self.demo = Some(d);
     }
 }

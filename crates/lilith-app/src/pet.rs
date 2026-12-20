@@ -489,6 +489,7 @@ impl Pet {
                 crate::talk::Picked::Said(s) => { self.apply(rig, Some(s)); None }
                 crate::talk::Picked::Music => Some("music".into()),
                 crate::talk::Picked::Answer(port, a) => Some(format!("answer:{port}:{a}")),
+                crate::talk::Picked::Dbg(k) => { self.debug_cmd(rig, k); None }
                 crate::talk::Picked::Nothing => None,
             };
         }
@@ -1557,7 +1558,7 @@ mod tests {
         let (zoom, cx, cy) = rig.camera(w, h);
         let v = View { x: 0, y: 0, w, h, zoom, cx, cy, dpi: 1.0 };
         pet.check_clock(&mut rig, 12);
-        pet.demo_start(&mut rig, false);
+        pet.demo_start(&mut rig, "tour");
         let (mut tucks, mut caps) = (vec![], 0);
         for _ in 0..(120 * 30) {
             rig.update(1.0 / 30.0);
@@ -1571,7 +1572,7 @@ mod tests {
         assert!(caps > 0);
         assert_eq!(rig.outfit.name, "casual");
         // reel: framed props poses, the skins swap per animation; a click-equivalent stop restores her
-        pet.demo_start(&mut rig, true);
+        pet.demo_start(&mut rig, "reel");
         let mut framed = false;
         for _ in 0..(200 * 30) {
             rig.update(1.0 / 30.0);
@@ -1582,6 +1583,23 @@ mod tests {
         assert!(framed, "some reel pose needs a wider frame");
         pet.demo_stop(&mut rig);
         assert!(!pet.demo_on() && rig.frame.is_none() && rig.props.is_empty());
+
+        // debugger: the bubble names the animation with its chips; Next steps on, a jump goes there, Close ends it
+        pet.demo_start(&mut rig, "debug");
+        for _ in 0..10 { rig.update(1.0 / 30.0); pet.tick(&mut rig, &v, (0, 0), 1.0 / 30.0); }
+        let first = pet.talk.bubble().unwrap().0.to_owned();
+        assert!(first.starts_with("Animation 1/"), "{first}");
+        let chips = pet.talk.chips().len();
+        assert!(chips > 50, "{chips} chips");
+        pet.bubble_click(&mut rig, Some(1));
+        for _ in 0..10 { rig.update(1.0 / 30.0); pet.tick(&mut rig, &v, (0, 0), 1.0 / 30.0); }
+        assert!(pet.talk.bubble().unwrap().0.starts_with("Animation 2/"));
+        pet.bubble_click(&mut rig, Some(chips - 1));   // the last animation (a mouth)
+        for _ in 0..(5 * 30) { rig.update(1.0 / 30.0); pet.tick(&mut rig, &v, (0, 0), 1.0 / 30.0); }
+        let last = pet.talk.bubble().unwrap().0.to_owned();
+        assert!(last.contains("talk_") && pet.demo_on(), "{last}");   // manual mode keeps replaying, never ends
+        pet.bubble_click(&mut rig, Some(4));
+        assert!(!pet.demo_on());
     }
 
     /// A second load (size / quality change reloads) must find its pages again: it once loaded 0/31 and she vanished.

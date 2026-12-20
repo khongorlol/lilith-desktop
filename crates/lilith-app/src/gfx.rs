@@ -57,18 +57,19 @@ pub struct Gfx {
     d2d: ID2D1DeviceContext,
     d2d_target: Option<ID2D1Bitmap1>,
     dwrite: IDWriteFactory,
-    fonts: Option<(f32, IDWriteTextFormat)>,
+    fonts: Option<(f32, IDWriteTextFormat, IDWriteTextFormat)>,   // size, bubble text, chips (smaller)
 }
 
 /// The speech bubble as pet.js styles it: white, rounded, a dark offset shadow, ink text, centred over her head.
 /// One sparkle this frame (index.html .spk / .spk.dot): centre px, size px, rotation deg, opacity.
 pub struct Spark { pub x: f32, pub y: f32, pub size: f32, pub rot: f32, pub opacity: f32, pub dot: bool }
 
-pub struct Bubble<'a> { pub text: &'a str, pub bottom: f32, pub opacity: f32, pub dpi: f32, pub chips: &'a [&'a str], pub action: bool }
+pub struct Bubble<'a> { pub text: &'a str, pub bottom: f32, pub opacity: f32, pub dpi: f32, pub chips: &'a [&'a str], pub action: bool, pub scroll: f32 }
 
 /// Where the bubble and its chips landed (window px: left, top, right, bottom), for clicks.
 #[derive(Clone, Debug, Default)]
-pub struct BubbleHit { pub rect: [f32; 4], pub chips: Vec<[f32; 4]> }
+/// Chips scrolled out of view are `[0.0; 4]`; max_scroll > 0 means the chip list scrolls (px), row is one row's step.
+pub struct BubbleHit { pub rect: [f32; 4], pub chips: Vec<[f32; 4]>, pub max_scroll: f32, pub row: f32 }
 
 fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     let mut code = None;
@@ -380,10 +381,13 @@ impl Gfx {
         if self.fonts.as_ref().is_none_or(|f| f.0 != size) {
             let fmt = unsafe { self.dwrite.CreateTextFormat(windows::core::w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, windows::core::w!(""))? };
             unsafe { fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * 1.4, size * 1.1)?; }
-            self.fonts = Some((size, fmt));
+            let cs = (size * 0.82).max(9.0 * b.dpi);
+            let chip = unsafe { self.dwrite.CreateTextFormat(windows::core::w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, cs, windows::core::w!(""))? };
+            unsafe { chip.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?; }
+            self.fonts = Some((size, fmt, chip));
         }
         self.d2d_target()?;
-        let fmt = &self.fonts.as_ref().unwrap().1;
+        let (_, fmt, chip_fmt) = self.fonts.as_ref().unwrap();
         let (padx, pady) = (14.0 * b.dpi, 7.0 * b.dpi);
         let text: Vec<u16> = b.text.encode_utf16().collect();
         let layout = unsafe { self.dwrite.CreateTextLayout(&text, fmt, w * 0.92 - 2.0 * padx, h * 0.45)? };
@@ -391,11 +395,11 @@ impl Gfx {
         unsafe { layout.GetMetrics(&mut m)? };
         // chips (dialogue.js .chips): pills under the text, wrapping, 4 px apart, 7 px below it
         let max_in = w * 0.92 - 2.0 * padx;
-        let (cpx, cpy, gap) = (9.0 * b.dpi, 4.0 * b.dpi, 4.0 * b.dpi);
+        let (cpx, cpy, gap) = (7.0 * b.dpi, 2.5 * b.dpi, 4.0 * b.dpi);
         let mut chip_lay = vec![];
         for c in b.chips {
             let t: Vec<u16> = c.encode_utf16().collect();
-            let l = unsafe { self.dwrite.CreateTextLayout(&t, fmt, max_in - 2.0 * cpx, h)? };
+            let l = unsafe { self.dwrite.CreateTextLayout(&t, chip_fmt, max_in - 2.0 * cpx, h)? };
             let mut cm = DWRITE_TEXT_METRICS::default();
             unsafe { l.GetMetrics(&mut cm)? };
             chip_lay.push((l, cm.width + 2.0 * cpx, cm.height + 2.0 * cpy));
@@ -403,16 +407,25 @@ impl Gfx {
         let mut place = vec![];   // (x, y) inside the content box
         let (mut x, mut y, mut row_h, mut chips_w) = (0.0f32, m.height + if b.chips.is_empty() { 0.0 } else { 7.0 * b.dpi }, 0.0f32, 0.0f32);
         for (_, cw, ch) in &chip_lay {
-            if x > 0.0 && x + cw > max_in { x = 0.0; y += row_h + gap; row_h = 0.0; }
+            if x > 0.0 && x + cw > max_in - 6.0 * b.dpi { x = 0.0; y += row_h + gap; row_h = 0.0; }
             place.push((x, y));
             x += cw + gap; row_h = row_h.max(*ch); chips_w = chips_w.max(x - gap);
         }
-        let content_h = if chip_lay.is_empty() { m.height } else { y + row_h };
-        let (bw, bh) = (m.width.max(chips_w) + 2.0 * padx, (content_h + 2.0 * pady).min(h * 0.45));
+        let chips_top = m.height + 7.0 * b.dpi;
+        let step = chip_lay.first().map_or(0.0, |c| c.2 + gap);
+        let all_h = if chip_lay.is_empty() { 0.0 } else { y + row_h - chips_top };
+        // the chip list shows at most 3 rows, and never more than fits above her head; the rest scrolls (wheel over it)
+        let room = b.bottom - 4.0 * b.dpi - 2.0 * pady - chips_top;
+        let view_h = all_h.min(3.0 * step - gap).min(room.max(step - gap));
+        let max_scroll = (all_h - view_h).max(0.0);
+        let scroll = b.scroll.clamp(0.0, max_scroll);
+        let bar_w = if max_scroll > 0.0 { 6.0 * b.dpi } else { 0.0 };
+        let content_h = if chip_lay.is_empty() { m.height } else { chips_top + view_h };
+        let (bw, bh) = (m.width.max(chips_w + bar_w) + 2.0 * padx, (content_h + 2.0 * pady).min(h * 0.45));
         let left = ((w - bw) / 2.0).round();
         let top = (b.bottom - bh).max(4.0 * b.dpi).round();
         let col = |r: u32, a: f32| D2D1_COLOR_F { r: ((r >> 16) & 255) as f32 / 255.0, g: ((r >> 8) & 255) as f32 / 255.0, b: (r & 255) as f32 / 255.0, a };
-        let mut hit = BubbleHit { rect: [left, top, left + bw, top + bh], chips: vec![] };
+        let mut hit = BubbleHit { rect: [left, top, left + bw, top + bh], chips: vec![], max_scroll, row: step };
         let rr = |dy: f32| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left, top: top + dy, right: left + bw, bottom: top + bh + dy }, radiusX: 14.0 * b.dpi, radiusY: 14.0 * b.dpi };
         unsafe {
             let d = &self.d2d;
@@ -433,13 +446,26 @@ impl Gfx {
                 d.FillRectangle(&D2D_RECT_F { left, top: top + bh - 3.0 * b.dpi, right: left + bw, bottom: top + bh }, &red);
             }
             let edge = d.CreateSolidColorBrush(&col(0x171722, 1.0), Some(&props))?;
+            let (vt, vb) = (top + pady + chips_top, top + pady + chips_top + view_h);
+            if !chip_lay.is_empty() { d.PushAxisAlignedClip(&D2D_RECT_F { left, top: vt - 1.0, right: left + bw, bottom: vb + 1.0 }, D2D1_ANTIALIAS_MODE_ALIASED); }
             for ((l, cw, ch), (cx, cy)) in chip_lay.iter().zip(&place) {
-                let r = D2D_RECT_F { left: left + padx + cx, top: top + pady + cy, right: left + padx + cx + cw, bottom: top + pady + cy + ch };
+                let r = D2D_RECT_F { left: left + padx + cx, top: top + pady + cy - scroll, right: left + padx + cx + cw, bottom: top + pady + cy + ch - scroll };
+                if r.bottom <= vt || r.top >= vb { hit.chips.push([0.0; 4]); continue; }
                 let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * b.dpi, radiusY: 4.0 * b.dpi };
                 d.FillRoundedRectangle(&rr, &fill);
                 d.DrawRoundedRectangle(&rr, &edge, 1.0 * b.dpi, None);
                 d.DrawTextLayout(Vector2 { X: r.left + cpx, Y: r.top + cpy }, l, &ink, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                hit.chips.push([r.left, r.top, r.right, r.bottom]);
+                hit.chips.push([r.left, r.top.max(vt), r.right, r.bottom.min(vb)]);
+            }
+            if !chip_lay.is_empty() { d.PopAxisAlignedClip(); }
+            if max_scroll > 0.0 {   // a thin scroll track and thumb at the right edge of the chip list
+                let (x1, x0) = (left + bw - padx * 0.45, left + bw - padx * 0.45 - 3.0 * b.dpi);
+                let track = d.CreateSolidColorBrush(&col(0x3a2f3f, 0.15), Some(&props))?;
+                let th = (view_h * view_h / all_h).max(10.0 * b.dpi);
+                let ty = vt + (view_h - th) * scroll / max_scroll;
+                let round = |t: f32, bt: f32| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x0, top: t, right: x1, bottom: bt }, radiusX: 1.5 * b.dpi, radiusY: 1.5 * b.dpi };
+                d.FillRoundedRectangle(&round(vt, vb), &track);
+                d.FillRoundedRectangle(&round(ty, ty + th), &ink);
             }
             d.PopAxisAlignedClip();
             d.EndDraw(None, None)?;

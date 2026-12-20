@@ -15,10 +15,10 @@ struct Shown { text: String, at: f64, until: Option<f64>, action: Option<String>
 
 /// A chip in her bubble (dialogue.js chips): your reply to her line, or a talk-menu topic (a player line id).
 #[derive(Clone, Debug)]
-pub enum Chip { Reply(i64), Topic(i64), Answer(u16, String) }
+pub enum Chip { Reply(i64), Topic(i64), Answer(u16, String), Dbg(usize) }
 
 /// What a chip click asks the pet to do.
-pub enum Picked { Said(Said), Music, Answer(u16, String), Nothing }
+pub enum Picked { Said(Said), Music, Answer(u16, String), Dbg(usize), Nothing }
 
 pub struct Talk {
     pub lines: Lines,
@@ -118,6 +118,11 @@ impl Talk {
         if let Some(s) = self.shown.as_mut() { s.chips = choices.iter().map(|c| (c.clone(), Chip::Answer(port, c.clone()))).collect(); }
     }
 
+    /// The animation debugger's bubble: a caption that stays, its controls and every animation as chips.
+    pub fn debug_bar(&mut self, text: &str, labels: &[String]) {
+        self.show(text, 0.0);
+        if let Some(s) = self.shown.as_mut() { s.chips = labels.iter().enumerate().map(|(i, l)| (l.clone(), Chip::Dbg(i))).collect(); }
+    }
     /// A chip was clicked.
     pub fn pick(&mut self, i: usize) -> Picked {
         let Some((_, c)) = self.shown.as_mut().and_then(|s| s.chips.get(i).cloned()) else { return Picked::Nothing };
@@ -131,6 +136,7 @@ impl Talk {
                 Picked::Said(self.run(p))
             }
             Chip::Answer(port, a) => Picked::Answer(port, a),
+            Chip::Dbg(i) => Picked::Dbg(i),
             Chip::Topic(id) => {
                 let Some(g) = self.graph.as_ref() else { return Picked::Nothing };
                 let Some(p) = g.players.iter().find(|p| p.id == id).cloned() else { return Picked::Nothing };
