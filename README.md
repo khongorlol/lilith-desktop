@@ -7,6 +7,8 @@
 
 <p align="center">
   <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-b9a8db?style=flat-square&labelColor=211d2d">
+  <img alt="macOS and Linux preview" src="https://img.shields.io/badge/macOS_%26_Linux-preview-b9a8db?style=flat-square&labelColor=211d2d">
+  <img alt="Native Rust" src="https://img.shields.io/badge/Built_with-Rust-d8b6cb?style=flat-square&labelColor=211d2d">
   <img alt="Original game voice" src="https://img.shields.io/badge/Voice-original_game-d8b6cb?style=flat-square&labelColor=211d2d">
   <img alt="Optional local chat" src="https://img.shields.io/badge/Chat-local_Ollama-abc7d9?style=flat-square&labelColor=211d2d">
   <img alt="Unofficial fan project" src="https://img.shields.io/badge/Unofficial-fan_project-c8bedc?style=flat-square&labelColor=211d2d">
@@ -74,10 +76,24 @@ I still want you to get the game and support its creators. This companion prepar
 
 **Version 2.0.0, Windows x64.** [Download Lilith 2 Setup](https://github.com/khongorlol/lilith-desktop/releases/latest). Executables are release attachments, not files in the source repository.
 
-2.0 is a native rewrite (Rust, Direct3D 11) of the 1.0.3 Electron app with the same character, voice and behaviour. On the test PC it uses about 205-220 MB in one process, where 1.0.3 used about 808 MB across seven, and a dragged Lilith trails the cursor by about 2 px instead of 15 px. New in 2.0:
+2.0 is a native rewrite (Rust, Direct3D 11) of the 1.0.3 Electron app with the same character, voice and behaviour. Measured idle on the same PC (Ryzen 7 7800X3D, Radeon RX 9070, 2 runs each):
+
+| | 1.0.3 (Electron) | 2.0 (Rust) |
+|---|---|---|
+| Memory (private) | 735 MB in 7 processes | 115 MB in 1 process |
+| Window on screen after launch | 1.1-1.5 s | 0.13 s |
+| Install size | 430 MB | 47 MB |
+| GPU memory | 232 MB | 66 MB |
+| Drag lag behind the cursor | 15 px | 2 px |
+| CPU (one core) | 9-15 % at 60 fps | about 6 % at 60 fps, more at 120-200 fps |
+
+New in 2.0:
 
 - **Scroll wheel over her:** her voice volume. **Ctrl + wheel:** her size, scaled smoothly on the GPU with her feet kept in place. Both show in a small pill above her head.
 - **Claude Code Drive mode:** talk to Claude through her (`/cc ...` in her chat, or `Ctrl+Alt+K`). Claude's actions drive her animations, every permission is asked on a card, and she sums up each turn.
+- **Frame rate:** tray, then Settings, then Frame rate: 60, 120, 144 or 200 fps (144 by default). 60 uses the least CPU.
+- **Talk menu that stays out of her way:** compact topic chips, at most three rows above her head; scroll the wheel over the bubble for the rest.
+- **Animation debugger:** tray, then Demo, then Animation debugger. Steps through every animation by name (Prev, Next, Replay, Auto-play), or jump to any one.
 - One small install, no Node.js needed for Claude hooks, and 1.0.x settings are taken over on first start (1.0.x itself is left alone).
 
 The Windows downloads are unsigned. See the [changelog](CHANGELOG.md) for what was checked.
@@ -113,11 +129,13 @@ On first start Lilith looks for the game in your Steam libraries. If it cannot f
 | Move her | Drag her and let go: she falls onto the window title bar below, or the floor. |
 | Voice volume | Mouse wheel over her. |
 | Size | Ctrl + mouse wheel over her, or tray, then Settings, then Size. |
+| More topics in her talk menu | Mouse wheel over her speech bubble. |
+| Frame rate | Tray, then Settings, then Frame rate (60 / 120 / 144 / 200). |
 | Tuck her away / bring her back | `Ctrl+Alt+C` |
 | Chat | `Ctrl+Alt+L`, or tray, then Talk |
 | Claude Code Drive mode | `Ctrl+Alt+K`, or type `/cc` and your request in her chat. |
 | Outfit, screen, voice, language, quality, chatter | Tray, then Settings |
-| Demo | Tray, then Demo (a one-minute tour, or every animation) |
+| Demo | Tray, then Demo (a one-minute tour, every animation, or the animation debugger) |
 
 ## Give Lilith a chat model
 
@@ -151,6 +169,20 @@ Lilith speaks with the original Japanese or Chinese recordings from your copy of
 
 Chat sends your conversation and her persona to the Ollama endpoint; with Claude hooks on, Claude's last reply is sent there too for her summary. Hook events can contain prompts, paths and commands and stay on your PC. App awareness reads the foreground app's name and window title locally (tray switch to turn it off). Review a copied log before sharing it.
 
+## How 2.0 is built
+
+1.0.3 was an Electron app: a Chromium renderer drawing her with PixiJS, a Node main process, and PowerShell helpers for Spotify and window watching, talking over IPC. 2.0 is one native process written in Rust:
+
+| Crate | What it does |
+|---|---|
+| `lilith-app` | The app (`lilith-rs`): transparent click-through window, Spine rendering on Direct3D 11 + DirectComposition (wgpu on macOS/Linux), drag and gravity, speech bubble, toolbar, tray, chat box, cards, setup, audio, music, Claude Drive. |
+| `lilith-life` | Her behaviour data: the game's dialogue graph, voice lines, moods, time-of-day rules, translations. |
+| `lilith-core` | Settings and 1.0.x migration, profile, Claude hook installer and receiver, app awareness, day records, chat prompts, crash/startup stability. |
+| `lilith-cc` | Claude Code Drive bridge: runs `claude -p` with stream-json, typed events, permission answers. |
+| `lilith-hook` | The small native Claude hook (`lilith-hook.exe`) that forwards a trimmed event to `127.0.0.1:47824`. Replaces the Node script. |
+
+Inside `lilith-app` a UI thread owns the windows and input, and a render thread runs her animation, behaviour and drawing; they share a few atomics and queues instead of IPC. `docs/ipc.md` maps every 1.0.3 IPC channel to its 2.0 owner, and `docs/RUST_MIGRATION_PLAN.md` is the plan the rewrite followed.
+
 ## Build from source
 
 Rust (stable) with the `x86_64-pc-windows-gnu` target, on Windows or cross-compiled from Linux with MinGW:
@@ -161,6 +193,8 @@ cargo test -p lilith-core -p lilith-life -p lilith-cc
 ```
 
 macOS and Linux (preview): `cargo build --release -p lilith-app -p lilith-hook` on the machine itself. `scripts/package-linux.sh` makes a tarball (`bin/`, `share/` with a `.desktop` entry), `scripts/package-macos.sh` makes an ad-hoc signed `Lilith.app` (menu bar only, no Dock icon). Linux build packages on Debian/Ubuntu: `libx11-dev libxkbcommon-x11-0 libgtk-3-dev libayatana-appindicator3-dev`. Differences from Windows: the bar, level pill, chat box and cards draw inside her window, the Claude panel is a text file opened in your editor, and audio plays through `afplay` / `pw-play` / `paplay` / `aplay`. `lilith-rs --headless-test out.png` checks the GPU path without the game files; `--window-test` opens the real window for 8 s.
+
+Test aids on every platform: `--act tour|reel|debug|setup|chair|sleep|sit|lie|tuck` starts that scene, and the log (`lilith.log`) prints fps, worst frame and memory every 10 s. Tests that need the game files: `LILITH_RIP=<rip folder> cargo test -p lilith-app -- --ignored --test-threads=1`.
 
 The installer is built with NSIS: `makensis -DVERSION=2.0.0 -DEXE=<lilith-rs.exe> -DHOOK=<lilith-hook.exe> -DEXTRACTOR=<extractor dir> -DOUT=<setup.exe> installer/lilith-rs.nsi`. The extractor is a PyInstaller build of `extract_lilith.py` (`scripts/build-extractor.py`, on Windows with Python 3.12). The 1.0.x Electron source stays in `lilith-pet/`.
 
