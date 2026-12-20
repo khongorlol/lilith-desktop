@@ -24,9 +24,13 @@ pub fn watch() -> Now {
     let now: Now = Arc::new(Mutex::new(None));
     let out = now.clone();
     std::thread::spawn(move || {
-        let Ok(m) = Manager::RequestAsync().and_then(|op| op.get()) else { crate::log_line("music: no media session manager"); return };
+        let mut m = None;
+        let mut misses = 0u32;
         loop {
-            let s = spotify(&m).and_then(|s| song(&s));
+            // a fresh manager after ~30 s without Spotify's session: a stale one can miss a session that came back
+            if m.is_none() || misses >= 20 { m = Manager::RequestAsync().and_then(|op| op.get()).ok(); misses = 0; }
+            let s = m.as_ref().and_then(spotify).and_then(|s| song(&s));
+            misses = if s.is_some() { 0 } else { misses + 1 };
             *out.lock().unwrap() = s;
             std::thread::sleep(std::time::Duration::from_millis(1500));
         }
@@ -34,10 +38,12 @@ pub fn watch() -> Now {
     now
 }
 
-/// toggle | next | prev, then the song it lands on (main.js music); None without a Spotify session.
+/// play | toggle | next | prev, then the song it lands on (main.js music); None without a Spotify session.
+/// play only starts a paused song: "Put on some music" used to toggle, which paused a song already playing.
 pub fn control(action: &str) -> Option<Song> {
     let m = Manager::RequestAsync().ok()?.get().ok()?;
     let s = spotify(&m)?;
+    if action == "play" { if !song(&s)?.playing { let _ = s.TryPlayAsync().ok()?.get(); std::thread::sleep(std::time::Duration::from_millis(150)); } return song(&s); }
     let _ = match action { "toggle" => s.TryTogglePlayPauseAsync(), "next" => s.TrySkipNextAsync(), "prev" => s.TrySkipPreviousAsync(), _ => return song(&s) }.ok()?.get();
     if action != "toggle" { std::thread::sleep(std::time::Duration::from_millis(600)); }   // Spotify updates its info a moment after skipping
     song(&s)

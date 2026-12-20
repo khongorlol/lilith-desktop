@@ -286,7 +286,7 @@ fn bubble_action(a: &str) {
     if let Some(t) = a.strip_prefix("copy:") { if clip(t) { say_key("copied", &[]); } }
     else if let Some(u) = a.strip_prefix("open:").filter(|u| u.starts_with("https://")) { unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &windows::core::HSTRING::from(u), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); } }
     else if let Some(p) = a.strip_prefix("file:") { show_file(p); }
-    else if a == "music" { music("toggle"); }
+    else if a == "music" { music("play"); }
     else if let Some((port, choice)) = a.strip_prefix("answer:").and_then(|r| r.split_once(':')) {   // lilith_ask: your choice back to the waiting tool
         use std::io::Write;
         if let Ok(p) = port.parse::<u16>() { if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", p)) { let _ = c.write_all(choice.as_bytes()); } }

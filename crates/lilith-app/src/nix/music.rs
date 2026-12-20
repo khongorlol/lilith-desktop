@@ -32,7 +32,7 @@ fn now() -> Option<Song> {
 
 #[cfg(target_os = "linux")]
 fn send(action: &str) -> Option<()> {
-    let m = match action { "toggle" => "PlayPause", "next" => "Next", "prev" => "Previous", _ => return Some(()) };
+    let m = match action { "play" => "Play", "toggle" => "PlayPause", "next" => "Next", "prev" => "Previous", _ => return Some(()) };
     dbus(&[&format!("org.mpris.MediaPlayer2.Player.{m}")]).map(|_| ())
 }
 
@@ -53,7 +53,7 @@ fn now() -> Option<Song> {
 
 #[cfg(target_os = "macos")]
 fn send(action: &str) -> Option<()> {
-    let c = match action { "toggle" => "playpause", "next" => "next track", "prev" => "previous track", _ => return Some(()) };
+    let c = match action { "play" => "play", "toggle" => "playpause", "next" => "next track", "prev" => "previous track", _ => return Some(()) };
     osa(&format!("if application \"Spotify\" is running then tell application \"Spotify\" to {c}")).map(|_| ())
 }
 
@@ -72,7 +72,7 @@ pub fn watch() -> Now {
 /// toggle | next | prev, then the song it lands on; None while Spotify isn't running.
 pub fn control(action: &str) -> Option<Song> {
     send(action)?;
-    if action != "toggle" { std::thread::sleep(std::time::Duration::from_millis(600)); }   // Spotify updates its info a moment after skipping
+    if action != "toggle" && action != "play" { std::thread::sleep(std::time::Duration::from_millis(600)); }   // Spotify updates its info a moment after skipping
     else { std::thread::sleep(std::time::Duration::from_millis(150)); }
     now()
 }
