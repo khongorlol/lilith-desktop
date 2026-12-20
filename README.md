@@ -159,6 +159,8 @@ On first start Lilith looks for the game in your Steam libraries. If it cannot f
 | Outfit, screen, voice, language, quality, chatter | Tray, then Settings |
 | Demo | Tray, then Demo (a one-minute tour, every animation, or the animation debugger) |
 
+On a Mac, **Ctrl** is the Control key and **Alt** is Option: `Control+Option+C` tucks her away, `Control+Option+L` opens chat, `Control+Option+K` starts Drive mode. Her menu is the moon icon in the menu bar.
+
 ## Give Lilith a chat model
 
 Chat runs locally through **Ollama with Llama 3.2** (`llama3.2:latest`). Her voice lines come from the game; the model only writes new text replies.
