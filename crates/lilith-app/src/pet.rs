@@ -232,6 +232,16 @@ impl Pet {
     }
 
     pub fn play(&mut self, rig: &mut Rig, anim: &str) {
+        // pet.js play: a standing action while she sits, lies or is in her chair / bed pulled her out of the pose
+        // half-broken. Sitting or lying she fidgets where she is instead; in the chair, bed or getting up, nothing.
+        if anim.starts_with("stand_") {
+            match self.activity {
+                Some(Activity::Sit) => return Self::fidget(rig, "sit_casual_shake_leg", "sit_casual_idle"),
+                Some(Activity::Lie) => { if rig.current(T_BODY).is_some_and(|c| c.1 == "lie_pajamas_idle") { Self::fidget(rig, "lie_pajamas_shake_leg", "lie_pajamas_idle"); } return; }
+                Some(Activity::Chair | Activity::Sleep | Activity::Waking | Activity::Standing) => return,
+                _ => {}
+            }
+        }
         if let Some(e) = rig.play(anim, false) { self.busy = true; self.then = Some((e, Then::Idle)); }
     }
 
@@ -1600,6 +1610,11 @@ mod tests {
         assert!(last.contains("talk_") && pet.demo_on(), "{last}");   // manual mode keeps replaying, never ends
         pet.bubble_click(&mut rig, Some(4));
         assert!(!pet.demo_on());
+        // a standing action while she sits on a window: she swings her legs there instead of breaking the pose
+        pet.activity = Some(Activity::Sit);
+        let _ = rig.ctl.animation_state.set_animation_by_name(T_BODY, "sit_casual_idle", true);
+        pet.play(&mut rig, "stand_casual_shy_giggle");
+        assert_eq!(rig.current(T_BODY).map(|c| c.1.to_owned()).as_deref(), Some("sit_casual_shake_leg"));
     }
 
     /// A second load (size / quality change reloads) must find its pages again: it once loaded 0/31 and she vanished.

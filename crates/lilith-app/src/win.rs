@@ -421,7 +421,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let mut r = RECT::default();
                     unsafe { let _ = GetWindowRect(hwnd, &mut r); }
                     let dpi = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
-                    crate::cardbox::open((r.left + r.right) / 2, r.bottom - (12.0 * dpi) as i32, dpi, &req, |a| shared().input.lock().unwrap().push(pet::Input::Card(a)));
+                    crate::cardbox::open((r.left + r.right) / 2, r.bottom - ((r.bottom - r.top) as f64 * 0.03) as i32, ((r.right - r.left) as f64 * 0.9) as i32, dpi, &req, |a| shared().input.lock().unwrap().push(pet::Input::Card(a)));
                 }
                 None => crate::cardbox::close(),
             }
@@ -592,7 +592,7 @@ pub fn run() -> std::result::Result<(), String> {
     log(&format!("start {}x{} at {},{} scale {scale}", w, h, bounds.left, bounds.top));
     crate::menu::add_tray(hwnd);
     if let Some(t) = arg("--chat") { s.chat_in.lock().unwrap().push(t); }   // test aid: one chat line at start, as if typed
-    match arg("--act").as_deref() { Some("chair") => s.input.lock().unwrap().push(pet::Input::Sys("act-chair")), Some("sleep") => s.input.lock().unwrap().push(pet::Input::Sys("act-sleep")), Some("lie") => s.input.lock().unwrap().push(pet::Input::Sys("act-lie")), Some("sit") => s.input.lock().unwrap().push(pet::Input::Sys("act-sit")), Some("tour") => s.input.lock().unwrap().push(pet::Input::Sys("demo-tour")), Some("reel") => s.input.lock().unwrap().push(pet::Input::Sys("demo-reel")), Some("debug") => s.input.lock().unwrap().push(pet::Input::Sys("demo-debug")),  _ => {} }   // test aid
+    match arg("--act").as_deref() { Some("chair") => s.input.lock().unwrap().push(pet::Input::Sys("act-chair")), Some("sleep") => s.input.lock().unwrap().push(pet::Input::Sys("act-sleep")), Some("lie") => s.input.lock().unwrap().push(pet::Input::Sys("act-lie")), Some("sit") => s.input.lock().unwrap().push(pet::Input::Sys("act-sit")), Some("tour") => s.input.lock().unwrap().push(pet::Input::Sys("demo-tour")), Some("reel") => s.input.lock().unwrap().push(pet::Input::Sys("demo-reel")), Some("debug") => s.input.lock().unwrap().push(pet::Input::Sys("demo-debug")), Some("setup") => s.input.lock().unwrap().push(pet::Input::Sys("setup")),  _ => {} }   // test aid
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
         if RegisterHotKey(Some(hwnd), HOTKEY_TUCK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C' as u32).is_err() { log("Ctrl+Alt+C is taken by another app"); }
