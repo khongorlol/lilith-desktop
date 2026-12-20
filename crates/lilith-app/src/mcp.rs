@@ -48,7 +48,7 @@ pub fn respond(req: &Value, post: &mut dyn FnMut(Value) -> Result<Option<String>
                 "lilith_say" | "lilith_emote" | "lilith_notify" => Err(format!("{name}: missing or invalid arguments")),
                 _ => return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": format!("unknown tool {name}") } })),
             };
-            match ev.and_then(|ev| post(ev)) {
+            match ev.and_then(post) {
                 Ok(Some(choice)) => text(&choice, false),
                 Ok(None) if name == "lilith_ask" => text("No answer within 2 minutes.", true),
                 Ok(None) => text("ok", false),

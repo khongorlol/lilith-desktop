@@ -7,14 +7,17 @@ pub enum When { Any, Never, At { ranges: Vec<(u32, u32)>, days: Vec<u32> } }
 
 const DAYS: [&str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 
-struct Re { rules: Vec<(Regex, Option<Option<Vec<(u32, u32)>>>)>, noon12: Regex, ampm: Regex, inthe: Regex, oclock: Regex, weekend: Regex, days: Vec<Regex> }
+/// None = never, Some(None) = any time, Some(Some(ranges)): hour ranges.
+type Rule = Option<Option<Vec<(u32, u32)>>>;
+
+struct Re { rules: Vec<(Regex, Rule)>, noon12: Regex, ampm: Regex, inthe: Regex, oclock: Regex, weekend: Regex, days: Vec<Regex> }
 
 fn re() -> &'static Re {
     static R: OnceLock<Re> = OnceLock::new();
     R.get_or_init(|| {
         let r = |s: &str| Regex::new(&format!("(?i){s}")).unwrap();
         // None = never, Some(None) = any time, Some(Some(ranges))
-        let rules: Vec<(&str, Option<Option<Vec<(u32, u32)>>>)> = vec![
+        let rules: Vec<(&str, Rule)> = vec![
             (r"birthday|new year|christmas|halloween|valentine|yesterday|past (week|month|year)|whole (week|month|year|season)|a whole year|this past|been at (the|your) (desk|computer)|been sitting for ages", None),
             (r"morning and (good )?night|night and (good )?morning", Some(None)),
             (r"last night", Some(Some(vec![(5, 12)]))),

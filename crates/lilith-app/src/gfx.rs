@@ -280,7 +280,7 @@ impl Gfx {
             let sx = 2.0 / (zoom * w as f64) * if flip_x { -1.0 } else { 1.0 };
             let xf = [cx as f32 * if flip_x { -1.0 } else { 1.0 }, cy as f32, sx as f32, (2.0 / (zoom * h as f64)) as f32];
 
-            ctx.OMSetRenderTargets(Some(&[self.rtv.clone()]), None);
+            ctx.OMSetRenderTargets(Some(std::slice::from_ref(&self.rtv)), None);
             ctx.ClearRenderTargetView(self.rtv.as_ref().unwrap(), &[0.0; 4]);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() }]));
             ctx.RSSetState(&self.raster);
@@ -346,12 +346,12 @@ impl Gfx {
             // radial-gradient(circle, ...) reaches the farthest corner: radius sqrt(2)/2 of the box
             let grad = |stops: &[D2D1_GRADIENT_STOP]| -> Result<ID2D1RadialGradientBrush> {
                 let c = d.cast::<ID2D1RenderTarget>()?.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-                d.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: Vector2 { X: 0.0, Y: 0.0 }, gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 }, radiusX: 0.7071, radiusY: 0.7071 }, None, &c)
+                d.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: Vector2 { X: 0.0, Y: 0.0 }, gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 }, radiusX: std::f32::consts::FRAC_1_SQRT_2, radiusY: std::f32::consts::FRAC_1_SQRT_2 }, None, &c)
             };
             let star_b = grad(&[stop(0.0, 1.0, 1.0, 1.0, 1.0), stop(0.35, 1.0, 1.0, 1.0, 1.0), stop(0.6, 1.0, 0.827, 0.918, 1.0), stop(1.0, 0.722, 0.827, 1.0, 1.0)])?;
             let dot_b = grad(&[stop(0.0, 1.0, 1.0, 1.0, 0.95), stop(0.25, 1.0, 1.0, 1.0, 0.95), stop(0.5, 1.0, 0.745, 0.882, 0.5), stop(0.72, 1.0, 0.745, 0.882, 0.0)])?;
             let glow_b = grad(&[stop(0.0, 1.0, 1.0, 1.0, 0.55), stop(0.7, 1.0, 1.0, 1.0, 0.0)])?;   // drop-shadow(0 0 3px #fff)
-            let circle = D2D1_ELLIPSE { point: Vector2 { X: 0.0, Y: 0.0 }, radiusX: 0.7071, radiusY: 0.7071 };
+            let circle = D2D1_ELLIPSE { point: Vector2 { X: 0.0, Y: 0.0 }, radiusX: std::f32::consts::FRAC_1_SQRT_2, radiusY: std::f32::consts::FRAC_1_SQRT_2 };
             d.SetTarget(&self.d2d_target.as_ref().unwrap().cast::<ID2D1Image>()?);
             d.BeginDraw();
             for k in list {

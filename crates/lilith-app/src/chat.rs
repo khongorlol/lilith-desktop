@@ -97,7 +97,7 @@ pub fn chat(model: &str, messages: &[Value], mut on_token: impl FnMut(&str)) -> 
 /// Start `ollama serve` in the background (ollama.js launch). Err: not installed.
 pub fn launch() -> std::io::Result<()> {
     let local = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Programs").join("Ollama").join("ollama.exe")).filter(|p| p.exists());
-    let mut c = std::process::Command::new(local.map_or_else(|| std::path::PathBuf::from("ollama"), |p| p));
+    let mut c = std::process::Command::new(local.unwrap_or_else(|| std::path::PathBuf::from("ollama")));
     c.arg("serve").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); }   // CREATE_NO_WINDOW
     c.spawn().map(|_| ())

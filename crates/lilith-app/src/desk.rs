@@ -85,7 +85,7 @@ pub fn watch(me: HWND) -> Watch {
         let mut n = 0u32;
         loop {
             let wins = windows(me);
-            let fg = if n % 7 == 0 { Some(foreground(me)) } else { None };
+            let fg = if n.is_multiple_of(7) { Some(foreground(me)) } else { None };
             if let Ok(mut g) = out.lock() { g.0 = wins; if let Some(f) = fg { g.1 = f; } }
             n = n.wrapping_add(1);
             std::thread::sleep(std::time::Duration::from_millis(150));

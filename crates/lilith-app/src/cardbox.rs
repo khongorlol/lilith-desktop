@@ -40,7 +40,7 @@ fn ok(h: HWND) {
             return send(format!("{:02}-{:02}", sel(m), sel(d)));
         }
     }
-    ANSWERS.with(|a| a.borrow().first().cloned()).map(send);
+    if let Some(a) = ANSWERS.with(|a| a.borrow().first().cloned()) { send(a) }
 }
 
 extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

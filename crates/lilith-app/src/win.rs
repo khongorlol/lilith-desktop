@@ -1068,7 +1068,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             asking = Some((id, tool, input, Instant::now()));
         } }
         s.driving.store(drive.is_some(), SeqCst);
-        while let Some(evt) = s.hooks.lock().unwrap().try_recv().ok() {
+        while let Ok(evt) = s.hooks.lock().unwrap().try_recv() {
             if evt["hook_event_name"] == "LilithMcp" { log(&format!("mcp {}", evt["tool"].as_str().unwrap_or(""))); if tuck_anim.is_none() { pet.on_mcp(&mut rig, &evt); } continue; }
             last_hook = Some(Instant::now());
             log(&format!("claude {} {}{}", evt["hook_event_name"].as_str().unwrap_or(""), evt["tool_name"].as_str().unwrap_or(""), if pet.tucked { " (tucked, ignored)" } else { "" }));

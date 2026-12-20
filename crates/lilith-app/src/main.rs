@@ -1,6 +1,7 @@
 //! Lilith 2.0 (Rust): a native desktop companion. Transparent click-through window, Spine render on Direct3D 11,
 //! smooth drag, gravity, her life behaviours, Claude Code reactions and Drive mode, local chat through Ollama.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![allow(clippy::type_complexity)]   // the window-thread state tuples read fine inline
 
 mod audio;
 mod chat;

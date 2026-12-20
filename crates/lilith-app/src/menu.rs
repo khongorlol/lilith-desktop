@@ -126,6 +126,7 @@ pub(crate) const VOICES: [&str; 3] = ["jp", "cn", "off"];
 pub(crate) const CHATTERS: [&str; 3] = ["chatty", "normal", "quiet"];
 
 /// What a menu pick asks of the app.
+#[allow(clippy::enum_variant_names)]   // CcPick: "pick a Claude folder", not a kind of Pick
 pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload, Setup, Launch(&'static str), File(usize), CopyLog, Hook(bool), Panel, CcDir(String), CcPick, CcNew, Update, Demo(&'static str), Resize }
 
 pub(crate) const OPEN: [(&str, &str); 4] = [("claude", "m.claudeCli"), ("chatgpt", "m.codexCli"), ("claude-web", "m.claudeWeb"), ("chatgpt-web", "m.gptWeb")];
@@ -134,8 +135,8 @@ pub(crate) const OPEN: [(&str, &str); 4] = [("claude", "m.claudeCli"), ("chatgpt
 unsafe fn item(m: HMENU, id: usize, text: &str, checked: bool, radio: bool) {
     let _ = AppendMenuW(m, MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED }, id, &HSTRING::from(text));
     if checked && radio {
-        let mut mi = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE, fType: MFT_RADIOCHECK, ..Default::default() };
-        let _ = SetMenuItemInfoW(m, id as u32, false, &mut mi);
+        let mi = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE, fType: MFT_RADIOCHECK, ..Default::default() };
+        let _ = SetMenuItemInfoW(m, id as u32, false, &mi);
     }
 }
 

@@ -286,7 +286,7 @@ pub fn date_words<T: chrono::TimeZone>(lang: &str, d: &chrono::DateTime<T>) -> (
         "uk" => L::uk_UA, "tr" => L::tr_TR, "vi" => L::vi_VN, "th" => L::th_TH, "id" => L::id_ID, _ => L::en_US,
     };
     let f = |p: &str| d.format_localized(p, loc).to_string();
-    let (h12, pm) = { let h = d.hour(); (if h % 12 == 0 { 12 } else { h % 12 }, h >= 12) };
+    let (h12, pm) = { let h = d.hour(); (if h.is_multiple_of(12) { 12 } else { h % 12 }, h >= 12) };
     let zh_day = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"][d.weekday().num_days_from_sunday() as usize].to_owned();
     match lang {
         "en" | "" => (f("%I:%M %p"), f("%B %-d"), f("%A")),
@@ -306,7 +306,7 @@ pub fn date_words<T: chrono::TimeZone>(lang: &str, d: &chrono::DateTime<T>) -> (
 
 /// alive.js hourText (Intl, hour only): en "7 PM", zh-CN "19时", ja "19時", zh-Hant "下午7時", ko "오후 7시", de "19 Uhr".
 pub fn hour_words(lang: &str, h: u32) -> String {
-    let (h12, pm) = (if h % 12 == 0 { 12 } else { h % 12 }, h >= 12);
+    let (h12, pm) = (if h.is_multiple_of(12) { 12 } else { h % 12 }, h >= 12);
     match lang {
         "en" | "" => format!("{h12} {}", if pm { "PM" } else { "AM" }),
         "zh-CN" => format!("{h}时"),

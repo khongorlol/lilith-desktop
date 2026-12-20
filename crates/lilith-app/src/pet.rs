@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 const T_MOUTH: usize = 2;
 /// life.js PERIOD_LINES and period(): what time of day it is for her lines.
-fn period(h: u32) -> &'static str { if (5..11).contains(&h) { "morning" } else if h < 17 && h >= 11 { "day" } else if (17..22).contains(&h) { "evening" } else { "night" } }
+fn period(h: u32) -> &'static str { if (5..11).contains(&h) { "morning" } else if (11..17).contains(&h) { "day" } else if (17..22).contains(&h) { "evening" } else { "night" } }
 fn period_re(p: &str) -> Option<&'static Regex> {
     static R: OnceLock<[Regex; 3]> = OnceLock::new();
     let r = R.get_or_init(|| [Regex::new(r"(?i)\bmorning\b|woke|wake").unwrap(), Regex::new("(?i)evening|tonight|dinner|sunset").unwrap(), Regex::new("(?i)night|sleep|bed|dream|late").unwrap()]);
@@ -27,7 +27,7 @@ const IDLE_BIAS_NIGHT: &[&str] = &["stand_pajamas_yawn", "stand_pajamas_drowsy_s
 pub struct View { pub x: i32, pub y: i32, pub w: f64, pub h: f64, pub zoom: f64, pub cx: f64, pub cy: f64, pub dpi: f64 }
 impl View {
     /// World point -> screen pixel (pet.js X()/Y()).
-    pub fn to_screen(&self, (wx, wy): (f64, f64)) -> (f64, f64) {
+    pub fn to_screen(self, (wx, wy): (f64, f64)) -> (f64, f64) {
         (self.x as f64 + self.w / 2.0 + (wx - self.cx) / self.zoom, self.y as f64 + self.h / 2.0 - (wy - self.cy) / self.zoom)
     }
 }
@@ -535,7 +535,7 @@ impl Pet {
                 let a = rig::MOOD_ANIM.iter().find(|(k, _)| *k == s("name")).map(|(_, a)| a[std::ptr::eq(rig.outfit, &PAJAMAS) as usize]);
                 if let Some(a) = a { self.play(rig, a); }
             }
-            "notify" => { self.talk.show_action(&format!("{}\n{}", s("title"), s("body")).trim().to_owned(), 0.0, "dismiss"); self.talk.attention_voice(); }
+            "notify" => { self.talk.show_action(format!("{}\n{}", s("title"), s("body")).trim(), 0.0, "dismiss"); self.talk.attention_voice(); }
             "ask" => {
                 let choices: Vec<String> = e["choices"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).map(str::to_owned).collect();
                 if let Some(port) = e["reply_port"].as_u64().and_then(|p| u16::try_from(p).ok()) { self.talk.ask(&s("question"), &choices, port); self.talk.attention_voice(); }
@@ -577,7 +577,7 @@ impl Pet {
                 let hs = h.to_string();
                 let text = match since {
                     Some(hr) => {
-                        let at = crate::talk::hour_words(&lang, hr as u32);
+                        let at = crate::talk::hour_words(&lang, hr);
                         i18n::t(&lang, "day.since", &[("app", &app), ("t", &at), ("h", &hs)])
                     }
                     None => i18n::t(&lang, "day.hours", &[("app", &app), ("h", &hs)]),
@@ -864,7 +864,7 @@ impl Pet {
         if self.dragging || self.busy || self.sulking || self.dozing || self.talk.chain_on() || self.change_to.is_some() || self.rand() > 0.6 * self.talk.rate() { return; }
         let h = Clock::now().hour;
         match kind {
-            "coding" => { if h >= 23 || h < 5 { self.talk.say_id(2051300); } else { let s = self.talk.fire("AppAwareCoding", None, false); self.apply(rig, s); } }
+            "coding" => { if !(5..23).contains(&h) { self.talk.say_id(2051300); } else { let s = self.talk.fire("AppAwareCoding", None, false); self.apply(rig, s); } }
             "video" => { let s = self.talk.fire("AppAwareVideo", None, false); self.apply(rig, s); }
             "browsing" => { self.talk.say_id(2051297); }
             "design" => { self.talk.say_id(2051298); }
