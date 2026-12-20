@@ -125,7 +125,7 @@ struct TurnTx(u64, Sender<(u64, ChatEv)>);
 impl TurnTx { fn send(&self, e: ChatEv) -> Result<(), std::sync::mpsc::SendError<(u64, ChatEv)>> { self.1.send((self.0, e)) } }
 
 /// main.js MODEL_SETUP_URL, as a bubble action.
-const MODEL_SETUP_URL: &str = "open:https://github.com/nuttyuwu/lilith-desktop#give-lilith-a-chat-model";
+const MODEL_SETUP_URL: &str = "open:https://github.com/khongorlol/lilith-desktop#give-lilith-a-chat-model";
 
 /// One reply on a worker thread: wake Ollama if needed, pick the model once, stream into tx.
 pub fn spawn(turn: u64, messages: Vec<Value>, model: std::sync::Arc<std::sync::Mutex<Option<String>>>, lang: String, tx: Sender<(u64, ChatEv)>) {

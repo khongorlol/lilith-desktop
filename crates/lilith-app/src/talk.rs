@@ -64,9 +64,8 @@ impl Talk {
     }
 
     fn vars(&self) -> Vars {
-        let now = chrono::Local::now();
-        Vars { name: self.name.clone().unwrap_or_else(|| self.tr("you")), time: now.format("%H:%M").to_string(),
-            date: now.format("%B %-d").to_string(), weekday: now.format("%A").to_string(), song: self.song.clone() }   // shortcut: English date words for every language
+        let (time, date, weekday) = date_words(&self.lang, &chrono::Local::now());
+        Vars { name: self.name.clone().unwrap_or_else(|| self.tr("you")), time, date, weekday, song: self.song.clone() }
     }
 
     /// pet.js show(): the bubble for ms (0 = until replaced).
@@ -268,5 +267,68 @@ impl Talk {
         let Some(l) = self.lines.say_line(Filter::Any, c.hour, c.weekday, self.song.is_some(), &self.voice, &mut self.rng) else { return };
         let sound = l.sound_id.clone();
         if let Some(v) = self.lines.voice(&sound, &self.voice) { self.audio.play(&v, true); }
+    }
+}
+
+/// life.js's Intl formats per language: (time as hour:minute, date as month + day, weekday), e.g. en "07:05 PM",
+/// "December 20", "Sunday"; ja "19:05", "12月20日", "日曜日"; ru "19:05", "20 декабря", "воскресенье".
+pub fn date_words<T: chrono::TimeZone>(lang: &str, d: &chrono::DateTime<T>) -> (String, String, String) where T::Offset: std::fmt::Display {
+    use chrono::{Datelike, Locale as L, Timelike};
+    let loc = match lang {
+        "zh-CN" => L::zh_CN, "zh-Hant" => L::zh_TW, "zh-HK" => L::zh_HK, "ja" => L::ja_JP, "ko" => L::ko_KR, "de" => L::de_DE,
+        "fr" => L::fr_FR, "es-419" => L::es_MX, "pt-BR" => L::pt_BR, "it" => L::it_IT, "pl" => L::pl_PL, "ru" => L::ru_RU,
+        "uk" => L::uk_UA, "tr" => L::tr_TR, "vi" => L::vi_VN, "th" => L::th_TH, "id" => L::id_ID, _ => L::en_US,
+    };
+    let f = |p: &str| d.format_localized(p, loc).to_string();
+    let (h12, pm) = { let h = d.hour(); (if h % 12 == 0 { 12 } else { h % 12 }, h >= 12) };
+    let zh_day = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"][d.weekday().num_days_from_sunday() as usize].to_owned();
+    match lang {
+        "en" | "" => (f("%I:%M %p"), f("%B %-d"), f("%A")),
+        "zh-CN" => (f("%H:%M"), f("%-m月%-d日"), zh_day),
+        "zh-Hant" => (format!("{}{:02}:{:02}", if pm { "下午" } else { "上午" }, h12, d.minute()), f("%-m月%-d日"), zh_day),
+        "zh-HK" => (format!("{}{}:{:02}", if pm { "下午" } else { "上午" }, h12, d.minute()), f("%-m月%-d日"), zh_day),
+        "ja" => (f("%H:%M"), f("%-m月%-d日"), f("%A")),
+        "ko" => (format!("{} {:02}:{:02}", if pm { "오후" } else { "오전" }, h12, d.minute()), f("%-m월 %-d일"), f("%A")),
+        "de" => (f("%H:%M"), f("%-d. %B"), f("%A")),
+        "es-419" | "pt-BR" => (f("%H:%M"), f("%-d de %B"), f("%A")),
+        "vi" => (f("%H:%M"), f("%-d tháng %-m"), f("%A")),
+        "id" => (f("%H.%M"), f("%-d %B"), f("%A")),
+        "ru" => (f("%H:%M"), f("%-d %B"), f("%A").to_lowercase()),
+        _ => (f("%H:%M"), f("%-d %B"), f("%A")),
+    }
+}
+
+/// alive.js hourText (Intl, hour only): en "7 PM", zh-CN "19时", ja "19時", zh-Hant "下午7時", ko "오후 7시", de "19 Uhr".
+pub fn hour_words(lang: &str, h: u32) -> String {
+    let (h12, pm) = (if h % 12 == 0 { 12 } else { h % 12 }, h >= 12);
+    match lang {
+        "en" | "" => format!("{h12} {}", if pm { "PM" } else { "AM" }),
+        "zh-CN" => format!("{h}时"),
+        "ja" => format!("{h}時"),
+        "zh-Hant" | "zh-HK" => format!("{}{h12}時", if pm { "下午" } else { "上午" }),
+        "ko" => format!("{} {h12}시", if pm { "오후" } else { "오전" }),
+        "de" => format!("{h} Uhr"),
+        "fr" => format!("{h} h"),
+        _ => format!("{h}:00"),
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    #[test]
+    fn dates_per_language() {
+        use chrono::TimeZone;
+        let d = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 19, 5, 0).unwrap();
+        let w = |l| super::date_words(l, &d);
+        assert_eq!(w("en"), ("07:05 PM".into(), "December 20".into(), "Sunday".into()));
+        assert_eq!(w("zh-CN"), ("19:05".into(), "12月20日".into(), "星期日".into()));
+        assert_eq!(w("zh-Hant").0, "下午07:05");
+        assert_eq!(w("ja"), ("19:05".into(), "12月20日".into(), "日曜日".into()));
+        assert_eq!(w("ru"), ("19:05".into(), "20 декабря".into(), "воскресенье".into()));
+        assert_eq!(w("de").1, "20. Dezember");
+        assert_eq!(w("ko").1, "12월 20일");
+        assert_eq!(super::hour_words("en", 0), "12 AM");
+        assert_eq!(super::hour_words("ja", 19), "19時");
+        assert_eq!(super::hour_words("zh-HK", 19), "下午7時");
     }
 }

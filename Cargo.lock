@@ -68,6 +68,7 @@ checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "num-traits",
+ "pure-rust-locales",
  "windows-link 0.2.1",
 ]
 
@@ -219,7 +220,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "lilith-app"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "lilith-cc",
@@ -236,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "lilith-cc"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -244,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "lilith-core"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "regex",
@@ -254,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "lilith-hook"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "lilith-core",
  "serde_json",
@@ -262,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "lilith-life"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "regex",
@@ -338,6 +339,12 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "pure-rust-locales"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "869675ad2d7541aea90c6d88c81f46a7f4ea9af8cd0395d38f11a95126998a0d"
 
 [[package]]
 name = "quote"

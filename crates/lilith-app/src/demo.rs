@@ -15,6 +15,7 @@ enum Step {
     Claude(serde_json::Value, f64),   // a Claude Code hook event, then wait s
     Wear(&'static Outfit),
     Tuck(bool, f64),
+    Drop(f64),                        // lift her and let go (gravity, landing on a window), then wait s
     Pose(String, usize, usize),       // reel: one animation as authored, framed, captioned "n/total"
     Unframe,
     Reset,                            // reel: setup pose, casual, idle
@@ -60,7 +61,7 @@ fn tour() -> Vec<Step> {
         ev(serde_json::json!({"hook_event_name": "Notification", "message": "Claude needs your permission to use Bash", "demo": true}), 2.2),
         ev(serde_json::json!({"hook_event_name": "Stop", "last_assistant_message": "x", "demo": true}), 0.0),
         Stream("Claude added dark mode and the tests pass~"),
-        // shortcut: demo.js's "Drop her" step (window thrown up, gravity) is left out; add it with a demo drop in win.rs if wanted
+        cap("Drop her: gravity, and she lands on windows", 2000.0), Drop(3.5),
         cap("Outfits", 1200.0), Wear(&PAJAMAS), Once("stand_pajamas_tsundere"), Wear(&CASUAL),
         cap("Ctrl+Alt+C: she hides and peeks from the corner", 2200.0), Tuck(true, 3.5), Tuck(false, 1.8),
         cap("Free fan project", 3000.0), Once("stand_casual_lazy_wave")]);
@@ -161,6 +162,7 @@ impl Pet {
                 Step::Claude(e, s) => { self.busy = false; self.on_claude(rig, &e); d.until = self.t + s; }
                 Step::Wear(o) => rig.apply_outfit(o),
                 Step::Tuck(on, s) => { self.tuck_req = Some(on); d.until = self.t + s; }
+                Step::Drop(s) => { self.drop_req = true; d.until = self.t + s; }
                 Step::Pose(n, i, total) => {
                     // each pose exactly as authored: no blend from the last one (stray hands), no leftover root offset
                     rig.ctl.animation_state.clear_tracks();

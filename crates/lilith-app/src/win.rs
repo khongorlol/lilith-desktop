@@ -709,7 +709,9 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     // resize (wheel / tray size): (visual height px, its velocity, target w, h). The window grows once at the start and
     // shrinks once at the end; in between she scales on the GPU (rig.vis) with her feet on the window's bottom centre.
     let mut grow: Option<(f64, f64, u32, u32)> = None;
-    let mut move_at_present: Option<(i32, i32, i32, i32)> = None;   // a resize's SetWindowPos, made right before its frame shows
+    let mut move_at_present: Option<(i32, i32, i32, i32)> = None;
+    let mut size_from: Option<u32> = None;
+    let mut drop_at: Option<Instant> = None;   // the demo's drop: when she lets go   // her height when a resize began: Grow / Shrink at the end   // a resize's SetWindowPos, made right before its frame shows
     let mut size_want = false;
     let mut follow_n = 0u8;
     // test aid --snap <dir>: her setup pose written as PNG 3 s after start and after each resize settles (sharpness checks)
@@ -883,6 +885,17 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 drop_now = true;
             }
         }
+        // demo.js "Drop her": up 35 % of the work area, a 350 ms hover, then the ordinary fall (main.js demo-drop)
+        if std::mem::take(&mut pet.drop_req) && !pet.tucked && tuck_anim.is_none() && rig.frame.is_none() && fall.is_none() && !s.dragging.load(SeqCst) {
+            let wa = work_area_at(hwnd);
+            let y = (s.win_y.load(SeqCst) - (wa.bottom - wa.top) * 35 / 100).max(wa.top);
+            unsafe { let _ = SetWindowPos(hwnd, None, s.win_x.load(SeqCst), y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+            s.win_y.store(y, SeqCst);
+            perch = None;
+            if rig.has(rig.outfit.falling) { rig.ctl.animation_state.set_empty_animation(rig::T_FACE, 0.1); let _ = rig.ctl.animation_state.set_animation_by_name(rig::T_BODY, rig.outfit.falling, true); }
+            drop_at = Some(Instant::now() + std::time::Duration::from_millis(350));
+        }
+        if drop_at.is_some_and(|t| Instant::now() >= t) { drop_at = None; drop_now = true; }
         if drop_now && matches!(pet.activity, Some(pet::Activity::Sit | pet::Activity::Lie | pet::Activity::Standing)) { pet.end_activity(&mut rig); pet.idle(&mut rig); }   // her ledge went away
         // sitting / lying on an edge (main.js 'sit'): the window hangs below the ledge, taller by the headroom her
         // standing pose needs while she sits down; the camera keeps the ledge under her
@@ -955,8 +968,9 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 if let Some(d) = drive.as_mut() { panel_add(hwnd, &format!("\n> {cc}\n")); if let Err(e) = d.send(cc) { log(&format!("drive send: {e}")); } }
                 continue;
             }
-            // shortcut: "Claude is open" = a hook event in the last 30 min (1.0.3 asks PowerShell for the Claude processes)
-            let open = last_hook.is_some_and(|t| t.elapsed().as_secs() < 1800);
+            // Claude is open: its desktop app or native CLI is running (claude-presence.js), Drive is on, or a hook spoke
+            // in the last 30 min (an npm-installed CLI runs as node.exe, which only its command line would tell apart)
+            let open = drive.is_some() || last_hook.is_some_and(|t| t.elapsed().as_secs() < 1800) || crate::desk::claude_open();
             if chat_mode != Some(open) { history.clear(); chat_mode = Some(open); }
             let mode = if open { lilith_core::prompts::CLAUDE_OPEN } else { lilith_core::prompts::CLAUDE_CLOSED };
             let mut msgs = vec![serde_json::json!({ "role": "system", "content": format!("{persona}\n\n{mode}") })];
@@ -973,10 +987,10 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 crate::chat::ChatEv::Token(t) => pet.chat_token(&t),
                 crate::chat::ChatEv::End(_) if turn == narrate_turn => {   // narration: not part of her chat history; a click shows Claude's reply
                     pet.chat_end(&mut rig);
-                    log(&format!("drive: narrated ({} chars)", pet.talk.shown_text().map_or(0, |b| b.chars().count())));
+                    log(&format!("claude: narrated ({} chars)", pet.talk.shown_text().map_or(0, |b| b.chars().count())));
                     if let Some(t) = pet.talk.shown_text().map(str::to_owned) { let more = lilith_life::i18n::t(&lang, "claude.clickReply", &[]); pet.talk.show_action(&format!("{t}\n{more}"), 15_000.0, "reply"); }
                 }   // narration: not part of her chat history
-                crate::chat::ChatEv::Error(ref e, _) if turn == narrate_turn => { log(&format!("drive: narration failed: {e}")); let t = lilith_life::i18n::t(&lang, "claude.finished", &[]); pet.talk.show_action(&t, 15_000.0, "reply"); }
+                crate::chat::ChatEv::Error(ref e, _) if turn == narrate_turn => { log(&format!("claude: narration failed: {e}")); let t = lilith_life::i18n::t(&lang, "claude.finished", &[]); pet.talk.show_action(&t, 15_000.0, "reply"); }
                 crate::chat::ChatEv::End(full) => {
                     pet.chat_end(&mut rig);
                     history.push(serde_json::json!({ "role": "user", "content": std::mem::take(&mut chat_user) }));
@@ -1022,7 +1036,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                     crate::chat::spawn(chat_turn, msgs, model.clone(), lang.clone(), chat_tx.clone());
                 }
                 crate::drive::DriveEv::Cc(_) => {}
-                crate::drive::DriveEv::Exited(_) => { log("drive: claude exited"); panel_add(hwnd, "\n=== Claude exited ===\n"); drive = None; turn_log = Default::default(); drive_text.clear(); }
+                crate::drive::DriveEv::Exited => { log("drive: claude exited"); panel_add(hwnd, "\n=== Claude exited ===\n"); drive = None; turn_log = Default::default(); drive_text.clear(); }
             }
         }
         // permission card: one ask at a time; 2 minutes unanswered (or Claude gone) = deny
@@ -1054,6 +1068,18 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             log(&format!("claude {} {}{}", evt["hook_event_name"].as_str().unwrap_or(""), evt["tool_name"].as_str().unwrap_or(""), if pet.tucked { " (tucked, ignored)" } else { "" }));
             note_file(&s.files, &evt);
             if tuck_anim.is_none() { pet.on_claude(&mut rig, &evt); }
+            // main.js: a finished task becomes one line in her voice (Ollama); a click on the bubble shows Claude's reply
+            let reply = evt["last_assistant_message"].as_str().unwrap_or("").trim();
+            if evt["hook_event_name"] == "Stop" && !reply.is_empty() && !pet.tucked && !pet.demo_on() {
+                pet.claude_reply = reply.to_owned();
+                let profile = set.get("profile").and_then(lilith_core::profile::clean);
+                let user = profile.map_or_else(|| std::env::var("USERNAME").unwrap_or_else(|_| "you".into()), |p| p.name);
+                let ask = format!("Claude just finished a task and said this:\n\"\"\"{}\"\"\"\nTell {user} in one short sentence, in your voice, what Claude did.", reply.chars().take(2500).collect::<String>());
+                chat_turn += 1;
+                narrate_turn = chat_turn;
+                let msgs = vec![serde_json::json!({ "role": "system", "content": format!("{persona}\n\n{}", lilith_core::prompts::CLAUDE_OPEN) }), serde_json::json!({ "role": "user", "content": ask })];
+                crate::chat::spawn(chat_turn, msgs, model.clone(), lang.clone(), chat_tx.clone());
+            }
         }
         pet.bar_open = crate::bar::BAR_TOP.load(SeqCst) != i32::MAX;
         if let pet::Act::StartDrag { grab } = pet.tick(&mut rig, &view, (cur.x, cur.y), dt) {
@@ -1088,6 +1114,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                     gfx.resize(w, h).map_err(|e| format!("resize: {e}"))?;
                 }
                 grow = Some((hv, v, tw, th));
+                size_from.get_or_insert(h);
                 let feet = (s.win_x.load(SeqCst) as f64 + w as f64 / 2.0, (s.win_y.load(SeqCst) + h as i32) as f64);
                 grow_stats = Some(grow_stats.map_or((feet, 0.0, 0.0, 0), |g| g));
                 rig.vis = hv / h as f64;
@@ -1145,6 +1172,12 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
                 let (f0, drift, worst_dt, n) = grow_stats.take().unwrap_or(((f.0, f.1), 0.0, 0.0, 0));
                 let drift = drift.max((f.0 - f0.0).abs().max((f.1 - f0.1).abs()));
                 log(&format!("size settled {tw}x{th} at {x},{y}: {n} frames, worst frame {:.1} ms, feet drift {drift:.1} px", worst_dt * 1000.0));
+                // the game's Grow / Shrink / MaxSize lines (1.0.3 fired them after its reload), once per resize
+                if let Some(from) = size_from.take().filter(|&f| f != th) {
+                    let frac = set.get("sizeFrac").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                    let max = frac >= lilith_core::settings::SIZE_MAX - 1e-3 || (frac == 0.0 && crate::menu::str_of(&set, "size") == "large");
+                    pet.size_said(&mut rig, if th < from { "Shrink" } else if max { "MaxSize" } else { "Grow" });
+                }
             }
         }
         // sofa / bed: a window sized to the pose, feet still on the floor; she vanishes for the jump (pet.js poof)

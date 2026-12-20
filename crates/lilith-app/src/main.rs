@@ -1,4 +1,5 @@
-//! Lilith 2.0 (Rust). Phase 1: transparent click-through window, Spine render, smooth drag, time-based fall.
+//! Lilith 2.0 (Rust): a native desktop companion. Transparent click-through window, Spine render on Direct3D 11,
+//! smooth drag, gravity, her life behaviours, Claude Code reactions and Drive mode, local chat through Ollama.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #![cfg_attr(not(windows), allow(dead_code))]

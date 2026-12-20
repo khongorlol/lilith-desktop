@@ -1,5 +1,5 @@
 //! pet.js behaviour on top of the rig: idle actions, clicks and hit areas, head pats, looking at you, outfit changes
-//! (tray and clock clothes) and the falling/landing poses. Life behaviours (life.js) replace `next_behavior` in Phase 3.
+//! (tray and clock clothes), the falling/landing poses, and her life behaviours (life.js / alive.js).
 use crate::rig::{self, Outfit, Rig, CASUAL, PAJAMAS, T_BODY, T_FACE};
 use crate::talk::{self, Said, Talk};
 use lilith_life::dialogue::{action_anim, Clock};
@@ -154,6 +154,7 @@ pub struct Pet {
     pub lang_out: Option<String>,
     pub demo: Option<demo::Demo>,
     pub tuck_req: Option<bool>,   // the demo hides / brings her back (win.rs runs the tuck)
+    pub drop_req: bool,   // the demo lifts her and lets go (win.rs: up 35 % of the screen, then gravity)
     music_talk_at: f64,
     last_song: String,
 }
@@ -163,14 +164,14 @@ const MUSIC_START: &[i64] = &[2051295, 2051296, 2051333, 2051294];  // "Oh my, y
 
 const MILESTONES: &[i64] = &[7, 30, 50, 100, 200, 300, 500, 730, 1000];
 
-enum Later { Comeback(i64), AfternoonNap(i64), Act(u8) }
+enum Later { Comeback(i64), AfternoonNap(i64), Act(u8), Pout }
 
 impl Pet {
     pub fn new(seed: u64, talk: Talk) -> Pet {
         Pet { busy: false, then: None, idle_timer: 20.0, down: None, dragging: false, falling: false, patting: false, t: 0.0, last_click: -1.0,
             look: (0.0, 0.0), look_from: 0.0, look_until: 0.0, next_glance: 20.0, cursor: (0, 0), cursor_at: 0.0, pillow_until: -1.0,
             change_to: None, change_at: 0.0, worn_by_clock: None, day_cycle: true, clock_clothes: true, adult: true, rng: seed | 1,
-            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None, props_q: vec![], snack_day: String::new(), birthday: None, since_ms: 0, milestone_at: 20.0, music_on: false, listen: false, bar_open: false, claude_reply: String::new(), menu_after_call: false, langs: vec![], lang_out: None, demo: None, tuck_req: None, music_talk_at: -1e9, last_song: String::new() }
+            talk, sulking: false, period: None, dozing: false, away_since: None, locked: false, night: Default::default(), pending: vec![], back_turned: false, tucked: false, perched: false, walk: None, walk_step: 0, last_tool_bubble: -10.0, claude_over: String::new(), claude_late: String::new(), streamed: String::new(), day_q: vec![], day_talk_at: -1e9, day_check_at: 60.0, activity: None, act_at: 0.0, act_check: 0.0, sleep_hello: -1.0, disturbs: 0, last_disturb: -10.0, frame_dirty: false, last_touch: 0.0, sit_req: None, lie_hello: -1.0, lie_sunk: false, setup: None, card: None, card_close: false, profile_out: None, props_q: vec![], snack_day: String::new(), birthday: None, since_ms: 0, milestone_at: 20.0, music_on: false, listen: false, bar_open: false, claude_reply: String::new(), menu_after_call: false, langs: vec![], lang_out: None, demo: None, tuck_req: None, drop_req: false, music_talk_at: -1e9, last_song: String::new() }
     }
 
     fn rand(&mut self) -> f64 {   // xorshift64*: idle variety only, no crypto
@@ -408,6 +409,13 @@ impl Pet {
     }
 
     /// pet.js onClaudeEvent: a Claude Code hook event (already slimmed by the receiver).
+    /// After a resize: the game's Grow / Shrink / MaxSize reaction (dialogue.js urlEv), not during a demo.
+    pub fn size_said(&mut self, rig: &mut Rig, trig: &str) {
+        if self.demo_on() || self.tucked { return; }
+        let s = self.talk.fire(trig, None, false);
+        self.apply(rig, s);
+    }
+
     pub fn on_claude(&mut self, rig: &mut Rig, evt: &serde_json::Value) {
         if self.dragging || self.tucked || self.setup.is_some() { return; }
         let ev = evt["hook_event_name"].as_str().unwrap_or("");
@@ -436,7 +444,7 @@ impl Pet {
                     "SessionStart" => self.talk.tr("claude.start"),
                     "UserPromptSubmit" => i18n::t(&self.talk.lang, "claude.task", &[("p", &cut(evt["prompt"].as_str().unwrap_or(""), 90))]),
                     "Notification" => evt["message"].as_str().filter(|m| !m.is_empty()).map_or_else(|| self.talk.tr("claude.needs"), str::to_owned),
-                    _ => self.talk.tr("claude.done"),   // shortcut: with a reply 1.0.3 streams an Ollama summary instead (Phase 5)
+                    _ => self.talk.tr("claude.done"),   // with a reply, win.rs streams her one-line summary over this
                 };
                 self.talk.show(&text, if ev == "Notification" { 0.0 } else { 4000.0 });   // Notification: stays until you click her
                 if ev == "Notification" && evt.get("demo").is_none() { self.talk.attention_voice(); }
@@ -568,8 +576,7 @@ impl Pet {
                 let hs = h.to_string();
                 let text = match since {
                     Some(hr) => {
-                        // shortcut: 12-hour clock for English, "H:00" elsewhere (1.0.3 uses Intl per language)
-                        let at = if lang == "en" { format!("{} {}", if hr % 12 == 0 { 12 } else { hr % 12 }, if hr < 12 { "AM" } else { "PM" }) } else { format!("{hr}:00") };
+                        let at = crate::talk::hour_words(&lang, hr as u32);
                         i18n::t(&lang, "day.since", &[("app", &app), ("t", &at), ("h", &hs)])
                     }
                     None => i18n::t(&lang, "day.hours", &[("app", &app), ("h", &hs)]),
@@ -701,6 +708,7 @@ impl Pet {
         for l in due {
             match l {
                 Later::Comeback(ms) => self.comeback(rig, ms),
+                Later::Pout => self.pout(rig),
                 Later::Act(k) => { self.idle(rig); match k { 1 => { rig.apply_outfit(&PAJAMAS); self.go_sleep(rig); } 2 => self.sit_down(rig), 3 => { rig.apply_outfit(&PAJAMAS); self.lie_down(rig); } _ => { rig.apply_outfit(&CASUAL); self.pull_chair(rig); } } }
                 Later::AfternoonNap(ms) => {
                     let h = Clock::now().hour;
@@ -736,7 +744,7 @@ impl Pet {
     }
 
     /// life.js nextBehavior, standing part: an action from her outfit (with the time-of-day bias), now and then one her
-    /// mood picks, and the game's idle chatter. shortcut: walks, chair/sofa, snack and sleep come with Phase 4 (window moves).
+    /// mood picks, and the game's idle chatter. Also walks, the sofa, the afternoon snack and sleep.
     fn next_behavior(&mut self, rig: &mut Rig) {
         let c = Clock::now();
         let p = period(c.hour);
@@ -750,7 +758,7 @@ impl Pet {
         if !casual && !self.perched && p != "night" && self.rand() < 0.15 { self.lie_down(rig); return; }   // pajamas, daytime: flops down on the floor
         if self.music_on { self.sway(rig); return; }   // Spotify is playing: she listens instead of her usual routine
         let r = self.rand();
-        // life.js: chair below 0.12, walk below 0.30. shortcut: no snack yet, that roll falls through to an action
+        // life.js: afternoon snack, then chair below 0.12, walk below 0.30
         if casual && !self.perched && (14..17).contains(&c.hour) && self.snack_day != c.date_key() && r < 0.25 {   // afternoon dessert, once a day
             self.snack_day = c.date_key();
             if self.prop_show(rig, &["stand_casual_dessert_up", "stand_casual_dessert_idle", "stand_casual_dessert_idle", "stand_casual_dessert_idle"]) { return; }
@@ -883,14 +891,28 @@ impl Pet {
     }
 
 
+    /// alive.js nag's pout: tsundere / pout, a wronged face and the game's Overtime line.
+    fn pout(&mut self, rig: &mut Rig) {
+        let a = if std::ptr::eq(rig.outfit, &PAJAMAS) { "stand_pajamas_tsundere" } else { "stand_casual_pout" };
+        if !self.busy && !self.sulking && rig.has(a) { self.play(rig, a); }
+        if rig.face_free() { let _ = rig.ctl.animation_state.set_animation_by_name(T_FACE, "emoji_wronged_1", false); }
+        let s = self.talk.fire("Overtime", None, true);
+        self.apply(rig, s);
+    }
+
     /// alive.js nag: still up after midnight. 1 a yawn, 2 tense, 3 a pout, 4 her back to you until you go to bed.
     fn nag(&mut self, rig: &mut Rig, n: u32) {
         let paj = std::ptr::eq(rig.outfit, &PAJAMAS);
         let act = |p: &mut Self, rig: &mut Rig, a: &str| if !p.busy && !p.sulking && rig.has(a) { p.play(rig, a); };
         if self.activity == Some(Activity::Sleep) && n <= 3 {
-            if n == 3 { self.talk.mood.add(-5.0, Clock::now().ms); self.wake(rig); }   // she gets up to tell you (shortcut: no pout 8 s later)
-            else { self.sleep_move(rig, if n == 1 { "sleep_pajamas_mumble" } else { "sleep_pajamas_rub_eyes" }); }
-            let s = self.talk.fire(if n == 3 { "Overtime" } else { "SleepStayUpTalk" }, None, true);
+            if n == 3 {   // she gets up to tell you: awake, then the pout 8 s later
+                self.talk.mood.add(-5.0, Clock::now().ms);
+                self.wake(rig);
+                self.pending.push((self.t + 8.0, Later::Pout));
+                return;
+            }
+            self.sleep_move(rig, if n == 1 { "sleep_pajamas_mumble" } else { "sleep_pajamas_rub_eyes" });
+            let s = self.talk.fire("SleepStayUpTalk", None, true);
             self.apply(rig, s.map(|s| Said { act: None, ..s }));
             return;
         }
@@ -905,13 +927,7 @@ impl Pet {
                 let s = self.talk.fire("Overtime", None, true);
                 if !self.apply(rig, s) { let t = self.talk.tr("mood.hmph"); self.talk.show(&t, 3000.0); }
             }
-            3 => {
-                self.talk.mood.add(-5.0, Clock::now().ms);
-                act(self, rig, if paj { "stand_pajamas_tsundere" } else { "stand_casual_pout" });
-                if rig.face_free() { let _ = rig.ctl.animation_state.set_animation_by_name(T_FACE, "emoji_wronged_1", false); }
-                let s = self.talk.fire("Overtime", None, true);
-                self.apply(rig, s);
-            }
+            3 => { self.talk.mood.add(-5.0, Clock::now().ms); self.pout(rig); }
             _ => {
                 self.talk.mood.add(-5.0, Clock::now().ms);
                 if self.activity == Some(Activity::Sleep) { return; }
@@ -1254,7 +1270,7 @@ impl Pet {
         }
     }
 
-    /// Pulled out of bed she takes her pillow along (life.js sleep activity, Phase 3).
+    /// Pulled out of bed she takes her pillow along (life.js sleep activity).
     pub fn keep_pillow(&mut self, rig: &mut Rig) { self.pillow_until = self.t + PILLOW_S; rig.bedding = true; let o = rig.outfit; rig.apply_outfit(o); }
 
     pub fn pillow_expired(&mut self, rig: &mut Rig) {
@@ -1569,6 +1585,7 @@ mod tests {
     }
 
     /// A second load (size / quality change reloads) must find its pages again: it once loaded 0/31 and she vanished.
+    /// Page slots are process-wide (one rig at a time in the app): run the real_ tests with --test-threads=1.
     #[test]
     #[ignore]
     fn real_reload() {

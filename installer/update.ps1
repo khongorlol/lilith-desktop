@@ -54,13 +54,13 @@ function Get-ReleaseText([string]$url) {
   } finally {$response.Dispose()}
 }
 function Assert-Asset($asset,[string]$tag) {
-  $expected='https://github.com/nuttyuwu/lilith-desktop/releases/download/'+$tag+'/'+$asset.name
+  $expected='https://github.com/khongorlol/lilith-desktop/releases/download/'+$tag+'/'+$asset.name
   if($asset.browser_download_url -cne $expected -or $asset.state -ne 'uploaded') {throw 'Unexpected release download location.'}
 }
 try {
   if($InstalledVersion -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {throw 'Installed version is unknown. Download the latest setup manually.'}
   if(-not [IO.Path]::IsPathRooted($InstallFolder) -or -not (Test-Path -LiteralPath (Join-Path $InstallFolder 'Lilith2.exe'))) {throw 'The installed Lilith2.exe was not found. Reinstall using setup.'}
-  $release=(Get-ReleaseText 'https://api.github.com/repos/nuttyuwu/lilith-desktop/releases/latest') | ConvertFrom-Json
+  $release=(Get-ReleaseText 'https://api.github.com/repos/khongorlol/lilith-desktop/releases/latest') | ConvertFrom-Json
   if($release.draft -or $release.prerelease -or $release.tag_name -notmatch '^v(\d+\.\d+\.\d+)$') {throw 'No supported stable release was returned.'}
   $latest=$Matches[1]
   $current=[version]($InstalledVersion -split '-')[0]
@@ -117,7 +117,7 @@ try {
     } else { $label.Text='Update cancelled. Your installation was not changed.' }
   }
 } catch {
-  if(-not $form.IsDisposed) {$label.Text="Could not update: $($_.Exception.Message)`r`nYou can retry setup or download it from github.com/nuttyuwu/lilith-desktop/releases.";$close.Enabled=$true}
+  if(-not $form.IsDisposed) {$label.Text="Could not update: $($_.Exception.Message)`r`nYou can retry setup or download it from github.com/khongorlol/lilith-desktop/releases.";$close.Enabled=$true}
 } finally {
   $script:installing=$false
   $client.Dispose()

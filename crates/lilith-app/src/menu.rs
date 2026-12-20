@@ -1,6 +1,5 @@
 //! Settings (its own file, never 1.0.x's), the tray icon and the menu shared by the tray and a right-click on her
-//! (main.js buildMenu). shortcut: Ollama status, Open, Files, Listen, Demo, About, Claude hook and Copy log come with
-//! Phases 5/6.
+//! (main.js buildMenu).
 use lilith_core::settings::{self as cfg, Settings};
 use lilith_life::i18n::t;
 use serde_json::Value;
@@ -206,7 +205,7 @@ pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, driving: bool, screens: &[S
         for (i, k) in ["m.demoTour", "m.demoReel", "m.demoStop"].iter().enumerate() { item(demo, ID_DEMO + i, &tr(k), false, false); }
         item(menu, ID_COPY_LOG, &tr("m.copyLog"), false, false);
         item(menu, ID_UPDATE, "Check for updates", false, false);
-        item(menu, ID_QUIT, &format!("{} (Rust)", tr("m.quit")), false, false);
+        item(menu, ID_QUIT, &tr("m.quit"), false, false);
 
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
@@ -256,12 +255,12 @@ fn pick(cmd: usize, s: &Settings) -> Pick {
 
 /// Tray icon from the app icon (PNG data straight into an HICON; the shell scales it).
 pub fn add_tray(hwnd: HWND) {
-    static ICON: &[u8] = include_bytes!("../../../lilith-pet/icon.png");
+    static ICON: &[u8] = include_bytes!("../assets/icon.png");   // original art (crescent + sparkle), no game artwork
     unsafe {
         let icon = CreateIconFromResourceEx(ICON, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR).unwrap_or_default();
         let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_APP_TRAY, hIcon: icon, ..Default::default() };
-        for (d, c) in nid.szTip.iter_mut().zip("Lilith (Rust)".encode_utf16()) { *d = c; }
+        for (d, c) in nid.szTip.iter_mut().zip("Lilith 2".encode_utf16()) { *d = c; }
         if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() { crate::log_line("tray icon not added"); }
     }
 }

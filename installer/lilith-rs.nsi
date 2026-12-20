@@ -1,10 +1,10 @@
 ; Lilith 2.0 (native) per-user installer. Side by side with 1.0.x: its own folder, shortcuts and uninstall key.
-; makensis -DVERSION=2.0.0-alpha.0 -DEXE=<lilith-rs.exe> -DHOOK=<lilith-hook.exe> -DOUT=<setup.exe> installer/lilith-rs.nsi
+; makensis -DVERSION=2.0.0 -DEXE=<lilith-rs.exe> -DHOOK=<lilith-hook.exe> -DEXTRACTOR=<lilith-extractor dir> -DOUT=<setup.exe> installer/lilith-rs.nsi
 ; A GitHub release must name it "Lilith.2.Setup.<version>.exe" (with SHA256SUMS.txt) for update.ps1 to find it.
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "2.0.0-alpha.0"
+  !define VERSION "2.0.0"
 !endif
 !define ROOT ".."
 !define UNINST "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lilith2"
@@ -17,8 +17,8 @@ InstallDir "$LOCALAPPDATA\Programs\Lilith 2"
 InstallDirRegKey HKCU "${UNINST}" "InstallLocation"
 SetCompressor /SOLID lzma
 
-!define MUI_ICON "${ROOT}\lilith-pet\build\icon.ico"
-!define MUI_UNICON "${ROOT}\lilith-pet\build\icon.ico"
+!define MUI_ICON "${ROOT}\crates\lilith-app\assets\icon.ico"
+!define MUI_UNICON "${ROOT}\crates\lilith-app\assets\icon.ico"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Lilith2.exe"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -34,11 +34,19 @@ Section "Lilith"
   File /oname=Lilith2.exe "${EXE}"
   ; Claude Code hook (tray -> Settings -> Claude hook points ~/.claude/settings.json here)
   File "${HOOK}"
-  File "${ROOT}\lilith-pet\build\icon.ico"
+  File "${ROOT}\crates\lilith-app\assets\icon.ico"
   File "${ROOT}\THIRD_PARTY_NOTICES.md"
+  SetOutPath "$INSTDIR\licenses"
+  File "${ROOT}\licenses\rusty_spine-LICENSE.txt"
+  SetOutPath "$INSTDIR"
   ; tray -> Check for updates: the latest stable GitHub release, SHA-256 checked, installed silently
   File "update.ps1"
-  ; first run reads her files from the player's own game copy (extract_lilith.py, Python 3, once)
+  ; first run reads her files from the player's own game copy, once: the bundled extractor (PyInstaller build of
+  ; extract_lilith.py, scripts/build-extractor.py), so no Python is needed; the script stays as the fallback
+!ifdef EXTRACTOR
+  SetOutPath "$INSTDIR\extractor"
+  File /r "${EXTRACTOR}\*"
+!endif
   SetOutPath "$INSTDIR\extract"
   File "${ROOT}\extract_lilith.py"
   File "${ROOT}\lilith_text.py"
@@ -64,8 +72,10 @@ Section "Uninstall"
   Delete "$INSTDIR\Lilith2.exe"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
+  RMDir /r "$INSTDIR\licenses"
   Delete "$INSTDIR\update.ps1"
   RMDir /r "$INSTDIR\extract"
+  RMDir /r "$INSTDIR\extractor"
   Delete "$INSTDIR\Uninstall Lilith 2.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\Lilith 2.lnk"

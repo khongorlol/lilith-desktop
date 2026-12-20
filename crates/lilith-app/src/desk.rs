@@ -93,3 +93,50 @@ pub fn watch(me: HWND) -> Watch {
     });
     w
 }
+
+fn image_path(pid: u32) -> Option<String> {
+    let p = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut b = [0u16; 512];
+    let mut n = b.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, windows::core::PWSTR(b.as_mut_ptr()), &mut n) }.is_ok();
+    unsafe { let _ = windows::Win32::Foundation::CloseHandle(p); }
+    ok.then(|| String::from_utf16_lossy(&b[..n as usize]))
+}
+
+/// claude-presence.js: the Claude desktop app with a visible window, or Claude Code's native claude.exe
+/// (~/.local/bin or ~/.local/share/claude/versions). Only a yes/no leaves here; no command line is read.
+pub fn claude_open() -> bool {
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    let mut pids = vec![0u32; 4096];
+    let mut got = 0u32;
+    if unsafe { EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut got) }.is_err() { return false; }
+    let shown: std::collections::HashSet<u32> = {
+        extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+            let s = unsafe { &mut *(l.0 as *mut std::collections::HashSet<u32>) };
+            unsafe { if IsWindowVisible(h).as_bool() { let mut pid = 0u32; GetWindowThreadProcessId(h, Some(&mut pid)); s.insert(pid); } }
+            true.into()
+        }
+        let mut s = std::collections::HashSet::new();
+        unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut s as *mut _ as isize)); }
+        s
+    };
+    pids[..got as usize / 4].iter().any(|&pid| image_path(pid).is_some_and(|p| claude_exe(&p, shown.contains(&pid))))
+}
+
+fn claude_exe(path: &str, has_window: bool) -> bool {
+    let p = path.to_ascii_lowercase().replace('/', "\\");
+    if !p.ends_with("\\claude.exe") { return false; }
+    p.contains("\\.local\\bin\\claude.exe") || p.contains("\\.local\\share\\claude\\versions\\") || has_window
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn claude_paths() {
+        assert!(super::claude_exe(r"C:\Users\a\.local\bin\claude.exe", false));
+        assert!(super::claude_exe(r"C:\Users\a\.local\share\claude\versions\2.1.341\claude.exe", false));
+        assert!(super::claude_exe(r"C:\Users\a\AppData\Local\AnthropicClaude\app-1.0\Claude.exe", true));
+        assert!(!super::claude_exe(r"C:\Users\a\AppData\Local\AnthropicClaude\app-1.0\Claude.exe", false));   // tray only
+        assert!(!super::claude_exe(r"C:\x\notclaude.exe", true));
+    }
+}
