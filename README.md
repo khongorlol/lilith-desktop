@@ -7,7 +7,7 @@
 
 <p align="center">
   <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-b9a8db?style=flat-square&labelColor=211d2d">
-  <img alt="macOS and Linux preview" src="https://img.shields.io/badge/macOS_%26_Linux-preview-b9a8db?style=flat-square&labelColor=211d2d">
+  <img alt="macOS and Linux untested" src="https://img.shields.io/badge/macOS_%26_Linux-untested-8a8296?style=flat-square&labelColor=211d2d">
   <img alt="Native Rust" src="https://img.shields.io/badge/Built_with-Rust-d8b6cb?style=flat-square&labelColor=211d2d">
   <img alt="Original game voice" src="https://img.shields.io/badge/Voice-original_game-d8b6cb?style=flat-square&labelColor=211d2d">
   <img alt="Optional local chat" src="https://img.shields.io/badge/Chat-local_Ollama-abc7d9?style=flat-square&labelColor=211d2d">
@@ -15,6 +15,9 @@
 </p>
 
 <p align="center"><a href="#why-shes-here">Our little introduction</a> · <a href="#see-her-on-your-desktop">Meet Lilith</a> · <a href="#install-or-run">Get started</a> · <a href="#controls">Controls</a> · <a href="#give-lilith-a-chat-model">Local chat</a></p>
+
+> [!IMPORTANT]
+> **Windows only for now.** The download and every test so far are Windows 10/11 x64. macOS and Linux support is in the source as an untested preview: it hasn't been run on a real Mac or Linux desktop yet, so expect problems there.
 
 ---
 
@@ -98,6 +101,25 @@ New in 2.0:
 
 The Windows downloads are unsigned. See the [changelog](CHANGELOG.md) for what was checked.
 
+### What changed: macOS and Linux (preview)
+
+> [!WARNING]
+> Untested. Lilith is Windows only for now. The macOS and Linux code builds from source, but nobody has run it on a real Mac or Linux desktop with the game yet.
+
+Lilith can now be built from source on macOS and Linux. Windows is unchanged.
+
+- **Same Lilith, new backends:** a native window that stays on top and lets clicks through where she isn't drawn, a GPU renderer (Metal on macOS, Vulkan or OpenGL on Linux) running the same Spine shader as Windows, and the same tray menu, hotkeys (`Ctrl+Alt+C`, `Ctrl+Alt+K`, `Ctrl+Alt+L`) and settings.
+- **Her bar, volume / size pill, chat box and cards** draw inside her own window instead of separate windows.
+- **Music:** Spotify and other players through MPRIS on Linux, Spotify or Music through AppleScript on macOS.
+- **Voice:** game clips play through `afplay` on macOS and `pw-play`, `paplay` or `aplay` on Linux.
+- **App awareness:** the foreground app, fullscreen tucking, idle time and title-bar perches use X11 on Linux and Quartz / AppKit on macOS.
+- **Claude Code:** hooks and Drive mode work the same way. The Claude panel opens as a text file in your editor.
+- **First run:** finds the game in Steam libraries (or asks for the folder) and runs the extractor with Python 3.
+- **Packaging:** `scripts/package-linux.sh` makes a tarball with a `.desktop` entry, `scripts/package-macos.sh` makes a `Lilith.app` that lives in the menu bar.
+- **Self-checks without the game:** `lilith-rs --headless-test out.png` renders a test frame on the GPU, and `lilith-rs --window-test` opens the real window for 8 seconds.
+
+Preview means it has passed the automated tests, a GPU self-test and a window test on Linux, and compiles for macOS, but hasn't yet been tried on a real Mac or Linux desktop with the game. Linux needs an X11 session or XWayland (Wayland can't place windows). There are no prebuilt Mac or Linux downloads yet.
+
 ## Requirements
 
 - Windows 10 or 11, x64, with a Direct3D 11 GPU.
@@ -136,6 +158,8 @@ On first start Lilith looks for the game in your Steam libraries. If it cannot f
 | Claude Code Drive mode | `Ctrl+Alt+K`, or type `/cc` and your request in her chat. |
 | Outfit, screen, voice, language, quality, chatter | Tray, then Settings |
 | Demo | Tray, then Demo (a one-minute tour, every animation, or the animation debugger) |
+
+On a Mac, **Ctrl** is the Control key and **Alt** is Option: `Control+Option+C` tucks her away, `Control+Option+L` opens chat, `Control+Option+K` starts Drive mode. Her menu is the moon icon in the menu bar.
 
 ## Give Lilith a chat model
 

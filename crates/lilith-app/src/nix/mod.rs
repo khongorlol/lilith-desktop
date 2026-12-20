@@ -359,8 +359,11 @@ impl ApplicationHandler<UserEv> for App {
             WindowEvent::CursorMoved { .. } => push(Ev::Move),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::MouseWheel { delta, .. } => {
-                // 120 units a notch on Windows; here a line is a notch and ~40 px of touchpad travel is one
-                self.wheel_px += match delta { MouseScrollDelta::LineDelta(_, y) => y as f64 * 40.0, MouseScrollDelta::PixelDelta(p) => p.y };
+                // 120 units a notch on Windows; here a line is a notch and ~40 pt of touchpad travel is one.
+                // Touchpad deltas come in physical pixels (x2 on Retina) and keep coming while a fling coasts, so a
+                // swipe over her while scrolling the window behind took the volume to 0: points, and a notch is 120 pt.
+                let scale = self.s.as_ref().map_or(1.0, |s| s.window.scale_factor());
+                self.wheel_px += match delta { MouseScrollDelta::LineDelta(_, y) => y as f64 * 40.0, MouseScrollDelta::PixelDelta(p) => p.y / scale / 3.0 };
                 let n = (self.wheel_px / 40.0).trunc() as i32;
                 self.wheel_px -= n as f64 * 40.0;
                 if n != 0 { push(Ev::Wheel(n, self.mods.control_key() || self.mods.super_key())); }

@@ -100,7 +100,30 @@ pub fn xid(_: &Window) -> u64 { 0 }
 /// On every Space and over full-screen apps' Spaces too, out of Cmd+Tab and Mission Control. Main thread.
 pub fn prepare(win: &Window) {
     use objc2_app_kit::NSWindowCollectionBehavior as B;
-    if let Some(w) = ns_window(win) { w.setCollectionBehavior(B::CanJoinAllSpaces | B::Stationary | B::FullScreenAuxiliary | B::IgnoresCycle); }
+    if let Some(w) = ns_window(win) {
+        w.setCollectionBehavior(B::CanJoinAllSpaces | B::Stationary | B::FullScreenAuxiliary | B::IgnoresCycle);
+        unconstrain(&w);
+    }
+}
+
+/// AppKit keeps a window's top below the menu bar (constrainFrameRect:toScreen:), even a borderless one. Her window
+/// often has to reach above the screen: sitting or standing on a window high up, its bottom is her seat / toe line and
+/// the window grows upwards, so AppKit pushed it down and she sank into the window she sat on (Windows has no such
+/// rule). Her window's class (winit's NSWindow subclass) gets a constrainFrameRect:toScreen: that keeps the frame.
+fn unconstrain(w: &objc2_app_kit::NSWindow) {
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    use objc2_foundation::NSRect;
+    extern "C-unwind" fn keep(_this: *mut AnyObject, _cmd: Sel, frame: NSRect, _screen: *mut AnyObject) -> NSRect { frame }
+    let enc = c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}@";
+    unsafe {
+        let cls = objc2::ffi::object_getClass((w as *const objc2_app_kit::NSWindow).cast::<AnyObject>()) as *mut AnyClass;
+        let imp: Imp = std::mem::transmute(keep as extern "C-unwind" fn(*mut AnyObject, Sel, NSRect, *mut AnyObject) -> NSRect);
+        let sel = objc2::sel!(constrainFrameRect:toScreen:);
+        let added = objc2::ffi::class_addMethod(cls, sel, imp, enc.as_ptr()).as_bool();
+        if !added { objc2::ffi::class_replaceMethod(cls, sel, imp, enc.as_ptr()); }
+        let probe = w.constrainFrameRect_toScreen(NSRect::new(objc2_foundation::NSPoint::new(0.0, 1.0e5), objc2_foundation::NSSize::new(10.0, 10.0)), None);
+        super::log(&format!("window frame unconstrained ({}): {}", if added { "added" } else { "replaced" }, if probe.origin.y == 1.0e5 { "ok" } else { "still constrained" }));
+    }
 }
 
 pub fn focusable(win: &Window, on: bool) { if on { win.focus_window(); } }

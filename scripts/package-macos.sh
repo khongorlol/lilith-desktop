@@ -18,6 +18,9 @@ for bin in lilith-rs lilith-hook; do
   lipo -create "${files[@]}" -output "$app/Contents/MacOS/$bin"
 done
 cp extract_lilith.py lilith_text.py "$app/Contents/Resources/"
+# bundled extractor (PyInstaller, no Python needed by the player); built for this Mac's architecture
+python3 scripts/build-extractor.py
+cp -R target/extractor/lilith-extractor "$app/Contents/Resources/extractor"
 iconset=$(mktemp -d)/lilith.iconset; mkdir -p "$iconset"
 for s in 16 32 128 256 512; do
   sips -z $s $s crates/lilith-app/assets/icon.png --out "$iconset/icon_${s}x${s}.png" >/dev/null

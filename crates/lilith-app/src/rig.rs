@@ -196,6 +196,9 @@ pub struct Rig {
     pub props: Vec<&'static str>,
     /// Wide poses (sofa, bed) are framed in a resized window: (x, y, w, h) skeleton units. None = standing frame.
     pub frame: Option<[f32; 4]>,
+    /// The standing frame: the skeleton's own bounds, grown on macOS / Linux to hold her standing idle. The macOS game's
+    /// skeleton says her feet end ~490 units above where they are drawn (hair ~150 below), so the window cut her feet off.
+    pub stand: [f32; 4],
     /// Skeleton units the camera moves up (sitting on a window's edge: the window drops by the same amount).
     pub seat_shift: f32,
     /// Window px of extra headroom above her while sitting / lying on a window (her scale stays).
@@ -273,9 +276,19 @@ impl Rig {
         let (own_eyes, arm_slots, lend, with_audio) = unsafe { rig_tables(data.c_ptr()) };
         let probe = unsafe { spSkeleton_create(data.c_ptr()) };
         let mut rig = Rig { ctl, pages, paths, k, _atlas: atlas, data, outfit: &CASUAL, bedding: false, worn: None, lend, own_eyes, arm_slots,
-            arm_start: HashMap::new(), probe, starts, sounds, cues, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0, tuck_right: false, props: vec![], frame: None, seat_shift: 0.0, head_up: 0.0, vis: 1.0, held: false };
+            arm_start: HashMap::new(), probe, starts, sounds, cues, with_audio, pat: None, look: (0.0, 0.0), looked: None, smooth: None, lean: 0.0, lean_to: 0.0, tuck_right: false, props: vec![], frame: None, stand: [0.0; 4], seat_shift: 0.0, head_up: 0.0, vis: 1.0, held: false };
         rig.apply_outfit(&CASUAL);
         rig.idle();
+        let d = [rig.data.x(), rig.data.y(), rig.data.width(), rig.data.height()];
+        rig.stand = d;
+        // shortcut: not measured on Windows, whose skeleton header already holds her (keeps 2.0's framing exact there)
+        #[cfg(not(windows))]
+        if let Some(b) = rig.sample_bounds(&[CASUAL.idle]) {
+            let (x0, y0) = (d[0].min(b[0]), d[1].min(b[1]));
+            let (x1, y1) = ((d[0] + d[2]).max(b[0] + b[2]), (d[1] + d[3]).max(b[1] + b[3]));
+            rig.stand = [x0, y0, x1 - x0, y1 - y0];
+            if rig.stand != d { crate::log_line(&format!("standing frame {:?} (skeleton says {:?})", rig.stand, d)); }
+        }
         rig.load_pages(&rig.pages_for(&CASUAL))?;
         Ok(rig)
     }
@@ -534,15 +547,14 @@ impl Rig {
 
     /// Camera framing from pet.js frameRender: (zoom = units per pixel, centre x, centre y) for a W x H px window.
     pub fn camera(&self, w: f64, h: f64) -> (f64, f64, f64) {
-        let d = &self.data;
-        let [fx, fy, fw, fh] = self.frame.unwrap_or([d.x(), d.y(), d.width(), d.height()]).map(|v| v as f64);
+        let [fx, fy, fw, fh] = self.frame.unwrap_or(self.stand).map(|v| v as f64);
         let zoom = (fw / (w * self.vis)).max(fh * HEAD / (h * self.vis - self.head_up)) * 1.04;   // sitting headroom doesn't rescale her
         let sx = self.ctl.skeleton.scale_x() as f64;
         (zoom, sx * (fx + fw / 2.0), fy + h * zoom / 2.0 - self.seat_shift as f64)
     }
 
     /// Units per window px at the standing frame (demo.js unitsPerDip): a framed window keeps her scale.
-    pub fn units_per_px(&self, w: f64, h: f64) -> f64 { (self.data.width() as f64 / w).max(self.data.height() as f64 * HEAD / h) }
+    pub fn units_per_px(&self, w: f64, h: f64) -> f64 { (self.stand[2] as f64 / w).max(self.stand[3] as f64 * HEAD / h) }
 
     /// Union of these animations' bounds (9 samples each) with the worn skin; rest: the pose whose lowest point is
     /// the floor (life.js frameFor). None when they fit the standing frame.
