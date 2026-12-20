@@ -703,6 +703,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
     let mut bubble_hit: Option<crate::gfx::BubbleHit> = None;   // last frame's bubble and chips, window px
     let (mut chip_scroll, mut chip_key) = (0.0f32, String::new());   // the chip list's scroll, and the chips it is for
     let mut skip_up = false;   // a press on the bubble: its release isn't hers either
+    let (mut unseen_since, mut unseen_logged): (Option<Instant>, bool) = (None, false);
     let mut poof = 9.0f64;   // seconds since the window jumped for a new frame
     // pet.js poof sparkles: a burst over her when she vanishes for a jump (frames, sitting, tuck)
     let (mut sparks, mut spark_t, mut burst_req): (Vec<crate::motion::Sparkle>, f64, bool) = (vec![], 9.0, false);
@@ -1386,6 +1387,25 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         }
 
         gfx.draw(&rs, (zoom, cx, cy), false, alpha).map_err(|e| format!("draw: {e}"))?;
+        // watchdog: she "vanished but kept talking" (2026-12-20). Log what the frame looked like when nothing of her is on screen.
+        {
+            let sx = |vx: f32| (vx as f64 - cx) / zoom + w as f64 / 2.0;
+            let sy = |vy: f32| h as f64 / 2.0 - (vy as f64 - cy) / zoom;
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+            for v in rs.iter().flat_map(|r| r.vertices.iter()) { let (x, y) = (sx(v[0]), sy(v[1])); x0 = x0.min(x); x1 = x1.max(x); y0 = y0.min(y); y1 = y1.max(y); }
+            let on_screen = !unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) }.is_invalid();
+            let on = on_screen && alpha > 0.01 && x1 > 0.0 && y1 > 0.0 && x0 < w as f64 && y0 < h as f64;
+            match (on, unseen_since) {
+                (false, None) => unseen_since = Some(Instant::now()),
+                (false, Some(t)) if !unseen_logged && t.elapsed().as_secs_f64() > 1.5 => {
+                    unseen_logged = true;
+                    log(&format!("UNSEEN on_screen {on_screen} alpha {alpha:.2} poof {poof:.2} tuck {} tucked {} bbox {x0:.0},{y0:.0}..{x1:.0},{y1:.0} in {w}x{h} at {},{} cam {zoom:.3},{cx:.1},{cy:.1} seat {:.1} head_up {:.1} vis {:.3} frame {:?} anim {:?} parts {}",
+                        tuck_anim.is_some(), pet.tucked, s.win_x.load(SeqCst), s.win_y.load(SeqCst), rig.seat_shift, rig.head_up, rig.vis, rig.frame, rig.current(rig::T_BODY).map(|c| c.1), rs.len()));
+                }
+                (true, Some(_)) => { if unseen_logged { log("seen again"); } (unseen_since, unseen_logged) = (None, false); }
+                _ => {}
+            }
+        }
         if let Some(dir) = snap_dir.as_ref().filter(|_| snap_pose) {   // test aid: her setup pose, no bubble, as rendered
             snap_pose = false;
             let f = dir.join(format!("{w}x{h}-{}.png", if snap_n == 0 { "start" } else { "resized" }));
