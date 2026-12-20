@@ -38,12 +38,20 @@ pub fn watch() -> Now {
     now
 }
 
-/// play | toggle | next | prev, then the song it lands on (main.js music); None without a Spotify session.
+/// play | pause | toggle | next | prev, then the song it lands on (main.js music); None without a Spotify session.
 /// play only starts a paused song: "Put on some music" used to toggle, which paused a song already playing.
 pub fn control(action: &str) -> Option<Song> {
     let m = Manager::RequestAsync().ok()?.get().ok()?;
     let s = spotify(&m)?;
-    if action == "play" { if !song(&s)?.playing { let _ = s.TryPlayAsync().ok()?.get(); std::thread::sleep(std::time::Duration::from_millis(150)); } return song(&s); }
+    if action == "play" || action == "pause" {
+        let want = action == "play";
+        if song(&s)?.playing != want {
+            let _ = if want { s.TryPlayAsync() } else { s.TryPauseAsync() }.ok()?.get();
+            // Spotify reports the new state a moment later; an idle Spotify accepts the command and never plays
+            for _ in 0..8 { std::thread::sleep(std::time::Duration::from_millis(150)); if song(&s)?.playing == want { break; } }
+        }
+        return song(&s);
+    }
     let _ = match action { "toggle" => s.TryTogglePlayPauseAsync(), "next" => s.TrySkipNextAsync(), "prev" => s.TrySkipPreviousAsync(), _ => return song(&s) }.ok()?.get();
     if action != "toggle" { std::thread::sleep(std::time::Duration::from_millis(600)); }   // Spotify updates its info a moment after skipping
     song(&s)

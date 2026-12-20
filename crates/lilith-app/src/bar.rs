@@ -1,7 +1,7 @@
 //! The right-click bar above her head (pet.js #bar): Claude, GPT, and Spotify previous / play-pause / next, drawn
 //! like 1.0's dark pill (index.html #bar). Music buttons keep it open; anything else, a click elsewhere or Esc closes it. UI thread.
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -12,6 +12,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const ACTIONS: [&str; 5] = ["claude", "chatgpt", "music-prev", "music-toggle", "music-next"];
 /// Screen y of the open bar's top, physical px (i32::MAX = closed): her bubble sits 3 px above it (pet.js layoutUi).
 pub static BAR_TOP: AtomicI32 = AtomicI32::new(i32::MAX);
+/// Spotify is playing: the middle music button shows pause, else play (set by the watcher and after each command).
+pub static PLAYING: AtomicBool = AtomicBool::new(false);
+const PLAY_TIMER: usize = 1;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const BG: COLORREF = COLORREF(0x1f1618);       // rgba(24,22,31,.9): the .9 is the window alpha
@@ -26,6 +29,7 @@ struct Ui { buttons: Vec<RECT>, divider: RECT, font: HFONT, dpi: f64 }
 thread_local! {
     static WIN: Cell<isize> = const { Cell::new(0) };
     static HOT: Cell<i32> = const { Cell::new(-1) };
+    static DRAWN: Cell<bool> = const { Cell::new(false) };   // the PLAYING the toggle icon was last painted with
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
     static ON: RefCell<Option<Box<dyn Fn(&'static str)>>> = const { RefCell::new(None) };
 }
@@ -46,7 +50,8 @@ fn hit(x: i32, y: i32) -> i32 {
 fn icon(a: &str) -> (&'static [(f64, f64)], &'static [[(f64, f64); 3]]) {
     match a {
         "music-prev" => (&[(2.0, 4.0)], &[[(14.0, 2.0), (14.0, 14.0), (5.0, 8.0)]]),
-        "music-toggle" => (&[(10.0, 12.0), (14.0, 16.0)], &[[(1.0, 2.0), (1.0, 14.0), (9.0, 8.0)]]),
+        "music-toggle" if PLAYING.load(SeqCst) => (&[(3.0, 6.0), (10.0, 13.0)], &[]),
+        "music-toggle" => (&[], &[[(3.0, 2.0), (3.0, 14.0), (13.0, 8.0)]]),
         _ => (&[(12.0, 14.0)], &[[(2.0, 2.0), (2.0, 14.0), (11.0, 8.0)]]),
     }
 }
@@ -60,6 +65,7 @@ unsafe fn paint(h: HWND) {
     let bg = brush(BG);
     FillRect(dc, &rc, bg);
     let _ = DeleteObject(bg.into());
+    DRAWN.set(PLAYING.load(SeqCst));
     UI.with(|u| {
         let Some(ui) = u.borrow().as_ref().map(|u| (u.buttons.clone(), u.divider, u.font, u.dpi)) else { return };
         let (buttons, divider, font, dpi) = ui;
@@ -131,6 +137,7 @@ extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == PLAY_TIMER => { if DRAWN.get() != PLAYING.load(SeqCst) { unsafe { let _ = InvalidateRect(Some(h), None, false); } } LRESULT(0) }
         WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => { close(); LRESULT(0) }
         WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => { close(); LRESULT(0) }   // a click elsewhere
         _ => unsafe { DefWindowProcW(h, msg, wp, lp) },
@@ -176,6 +183,7 @@ pub fn toggle(x: i32, y: i32, dpi: f64, on: impl Fn(&'static str) + 'static) {
         BAR_TOP.store(y - hh, SeqCst);
         let _ = SetLayeredWindowAttributes(f, COLORREF(0), 230, LWA_ALPHA);
         let _ = SetWindowRgn(f, Some(CreateRoundRectRgn(0, 0, ww + 1, hh + 1, hh, hh)), false);
+        SetTimer(Some(f), PLAY_TIMER, 250, None);
         if std::env::args().any(|a| a == "--bar-preview") { let _ = ShowWindow(f, SW_SHOWNOACTIVATE); return; }
         let _ = ShowWindow(f, SW_SHOW);
         let _ = SetForegroundWindow(f);   // you right-clicked her: closes when you click elsewhere

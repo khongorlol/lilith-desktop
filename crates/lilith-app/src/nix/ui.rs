@@ -26,6 +26,8 @@ const BAR_EDGE: u32 = 0x3b3745;
 const BAR_DIV: u32 = 0x49434f;
 const BAR_INK: u32 = 0xe4e0eb;
 pub const BAR_ACTIONS: [&str; 5] = ["claude", "chatgpt", "music-prev", "music-toggle", "music-next"];
+/// Spotify is playing: the middle music button shows pause, else play.
+pub static PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct Ui { fs: FontSystem, cache: SwashCache, pub pix: Pixmap, pub used: bool }
 
@@ -234,7 +236,8 @@ impl Ui {
                 let p = |x: f32, y: f32| (ox + x * s, oy + y * s);
                 let (bars, tris): (&[(f32, f32)], &[[(f32, f32); 3]]) = match BAR_ACTIONS[i] {
                     "music-prev" => (&[(2.0, 4.0)], &[[(14.0, 2.0), (14.0, 14.0), (5.0, 8.0)]]),
-                    "music-toggle" => (&[(10.0, 12.0), (14.0, 16.0)], &[[(1.0, 2.0), (1.0, 14.0), (9.0, 8.0)]]),
+                    "music-toggle" if PLAYING.load(std::sync::atomic::Ordering::SeqCst) => (&[(3.0, 6.0), (10.0, 13.0)], &[]),
+                    "music-toggle" => (&[], &[[(3.0, 2.0), (3.0, 14.0), (13.0, 8.0)]]),
                     _ => (&[(12.0, 14.0)], &[[(2.0, 2.0), (2.0, 14.0), (11.0, 8.0)]]),
                 };
                 for &(a, b2) in bars { let (p0, p1) = (p(a, 2.0), p(b2, 14.0)); self.fill(Rect::from_ltrb(p0.0, p0.1, p1.0, p1.1).map(PathBuilder::from_rect), ink, 1.0, None); }

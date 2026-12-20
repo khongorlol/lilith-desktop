@@ -644,7 +644,7 @@ fn render_loop(s: &Shared) -> Result<bool, String> {
         }
         for (t, a) in std::mem::take(&mut *s.say.lock().unwrap()) { match a { Some(a) => pet.talk.show_action(&t, 0.0, &a), None => pet.talk.show_default(&t) } }
         let now_song = s.music.lock().unwrap().clone();
-        if now_song != last_song { log(&format!("spotify {}", now_song.as_ref().map_or("none", |m| if m.playing { "playing" } else { "paused" }))); last_song = now_song; if tuck_anim.is_none() { pet.on_music(&mut rig, last_song.as_ref()); } }
+        if now_song != last_song { super::ui::PLAYING.store(now_song.as_ref().is_some_and(|m| m.playing), std::sync::atomic::Ordering::SeqCst); log(&format!("spotify {}", now_song.as_ref().map_or("none", |m| if m.playing { "playing" } else { "paused" }))); last_song = now_song; if tuck_anim.is_none() { pet.on_music(&mut rig, last_song.as_ref()); } }
         let typed: Vec<String> = std::mem::take(&mut *s.chat_in.lock().unwrap());
         if s.stop_drive.swap(false, SeqCst) { if let Some(mut d) = drive.take() { d.kill(); log("drive: stopped from the menu"); pet.chat_error(&mut rig, "Claude stopped."); } }
         for text in typed {

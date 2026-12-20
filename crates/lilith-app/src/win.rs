@@ -59,6 +59,7 @@ struct Shared {
 
 static QUALITY: AtomicI32 = AtomicI32::new(0);
 static BUBBLE_HOVER: AtomicBool = AtomicBool::new(false);   // cursor over a bubble whose chip list scrolls
+static BUBBLE_TOP: AtomicI32 = AtomicI32::new(i32::MAX);   // screen y of her speech bubble's top, physical px (MAX = none)
 static BUBBLE_WHEEL: AtomicI32 = AtomicI32::new(0);   // wheel notches for that list, taken by the render thread
 static SHARED: std::sync::OnceLock<Arc<Shared>> = std::sync::OnceLock::new();
 fn shared() -> &'static Arc<Shared> { SHARED.get().unwrap() }
@@ -241,7 +242,8 @@ fn music(action: &'static str) {
         let lang = crate::menu::str_of(&crate::menu::get(), "lang");
         let t = |k: &str| lilith_life::i18n::t(&lang, k, &[]);
         let line = match crate::music::control(action) {
-            Some(m) => format!("♪ {}{}{}", m.title, if m.artist.is_empty() { String::new() } else { format!(" — {}", m.artist) }, if m.playing { String::new() } else { t("spotify.paused") }),
+            Some(m) if action == "play" && !m.playing => { crate::bar::PLAYING.store(false, SeqCst); t("spotify.stuck") }
+            Some(m) => { crate::bar::PLAYING.store(m.playing, SeqCst); format!("♪ {}{}{}", m.title, if m.artist.is_empty() { String::new() } else { format!(" — {}", m.artist) }, if m.playing { String::new() } else { t("spotify.paused") }) }
             None => t("spotify.none"),
         };
         shared().say.lock().unwrap().push((line, None));
@@ -345,7 +347,12 @@ fn wheel(hwnd: HWND, notches: i32, ctrl: bool) {
         (if v == 0 { format!("{}: {}", t("m.voice"), t("v.off")) } else { format!("{} {v}%", t("m.voice")) }, v as f32 / 100.0)
     };
     let (x, y, dpi) = above_head(hwnd);
-    crate::level::show(x, y.min(crate::bar::BAR_TOP.load(SeqCst)), dpi, &label, frac);
+    crate::level::show(x, pill_y(y, dpi), dpi, &label, frac);
+}
+
+/// The volume / size pill's bottom: above her head, the open bar and her speech bubble (it used to sit behind the bubble).
+fn pill_y(y: i32, dpi: f64) -> i32 {
+    y.min(crate::bar::BAR_TOP.load(SeqCst)).min(BUBBLE_TOP.load(SeqCst).saturating_sub((4.0 * dpi) as i32))
 }
 
 /// Where the bar and the pill sit: centred over her, bottom 10 px above her hair (physical px), and the dpi scale.
@@ -393,6 +400,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let dpi = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
             let y = (r.top + s.head_y.load(SeqCst) - (10.0 * dpi) as i32).max(r.top + (40.0 * dpi) as i32);
             crate::bar::toggle((r.left + r.right) / 2, y, dpi, move |a| match a {
+                "music-toggle" => music(if crate::bar::PLAYING.load(SeqCst) { "pause" } else { "play" }),   // the icon says which
                 m if m.starts_with("music-") => music(&m[6..]),
                 a => launch(a),
             });
@@ -428,8 +436,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_APP_FOLLOW => {
-            let (x, y, _) = above_head(hwnd);
-            crate::level::follow(x, y.min(crate::bar::BAR_TOP.load(SeqCst)));
+            let (x, y, dpi) = above_head(hwnd);
+            crate::level::follow(x, pill_y(y, dpi));
             crate::bar::follow(x, y);
             LRESULT(0)
         }
@@ -952,7 +960,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         }
         for (t, a) in std::mem::take(&mut *s.say.lock().unwrap()) { match a { Some(a) => pet.talk.show_action(&t, 0.0, &a), None => pet.talk.show_default(&t) } }
         let now_song = s.music.lock().unwrap().clone();
-        if now_song != last_song { log(&format!("spotify {}", now_song.as_ref().map_or("none", |m| if m.playing { "playing" } else { "paused" }))); last_song = now_song; if tuck_anim.is_none() { pet.on_music(&mut rig, last_song.as_ref()); } }
+        if now_song != last_song { crate::bar::PLAYING.store(now_song.as_ref().is_some_and(|m| m.playing), SeqCst); log(&format!("spotify {}", now_song.as_ref().map_or("none", |m| if m.playing { "playing" } else { "paused" }))); last_song = now_song; if tuck_anim.is_none() { pet.on_music(&mut rig, last_song.as_ref()); } }
         let typed: Vec<String> = std::mem::take(&mut *s.chat_in.lock().unwrap());
         if s.stop_drive.swap(false, SeqCst) { if let Some(mut d) = drive.take() { d.kill(); log("drive: stopped from the menu"); pet.chat_error(&mut rig, "Claude stopped."); } }
         for text in typed {
@@ -1409,6 +1417,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
         let wheel_n = BUBBLE_WHEEL.swap(0, SeqCst);
         if let Some(b) = &bubble_hit { chip_scroll = (chip_scroll - wheel_n as f32 * b.row).clamp(0.0, b.max_scroll); }
         bubble_hit = None;
+        BUBBLE_TOP.store(i32::MAX, SeqCst);
         if let Some((text, opacity)) = pet.talk.bubble() {
             // bottom edge 10 px above the top of her hair (pet.js layoutUi)
             let bar = crate::bar::BAR_TOP.load(SeqCst);
@@ -1418,7 +1427,7 @@ fn render_loop(s: &Shared) -> std::result::Result<bool, String> {
             let key = chips.join("\n");
             if key != chip_key { chip_key = key; chip_scroll = 0.0; }   // a new menu starts at its top
             let action = pet.talk.action().is_some();
-            match gfx.bubble(&crate::gfx::Bubble { text, bottom, opacity, dpi: dpi as f32, chips: &chips, action, scroll: chip_scroll }) { Ok(hit) => bubble_hit = Some(hit), Err(e) => log(&format!("bubble: {e}")) }
+            match gfx.bubble(&crate::gfx::Bubble { text, bottom, opacity, dpi: dpi as f32, chips: &chips, action, scroll: chip_scroll }) { Ok(hit) => { BUBBLE_TOP.store(s.win_y.load(SeqCst) + hit.rect[1] as i32, SeqCst); bubble_hit = Some(hit) } Err(e) => log(&format!("bubble: {e}")) }
         }
         gfx.present().map_err(|e| format!("present: {e}"))?;
         if let Some((x, y, ww, wh)) = move_at_present.take() {
