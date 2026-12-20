@@ -87,6 +87,7 @@ The Windows downloads are unsigned. See the [changelog](CHANGELOG.md) for what w
 - Windows 10 or 11, x64, with a Direct3D 11 GPU.
 - Your own installed copy of *The NOexistenceN of Lilith* for the one-time asset preparation. Lilith reads the model, voices and dialogue from it into `%USERPROFILE%\LilithRip` and reuses them afterwards. The setup includes the extraction tool, so no Python is needed.
 - About 1-2 GB for the extracted game data.
+- macOS and Linux (preview, built from source; see below): macOS 11+ (Metal), or Linux with an X11 session or XWayland and Vulkan or OpenGL drivers. Python 3 runs the one-time extraction there (it installs UnityPy with pip if missing) and the data goes to `~/LilithRip`. You can also copy `LilithRip` over from a Windows PC.
 - Optional: Spotify desktop for music controls; Ollama with a chat model for conversation; Claude Code for coding reactions and Drive mode.
 
 The model, textures, voices and dialogue are never bundled or downloaded by this project: they come from your copy of the game. The app icon is original art, not taken from the game.
@@ -158,6 +159,8 @@ Rust (stable) with the `x86_64-pc-windows-gnu` target, on Windows or cross-compi
 cargo build --release --target x86_64-pc-windows-gnu -p lilith-app -p lilith-hook
 cargo test -p lilith-core -p lilith-life -p lilith-cc
 ```
+
+macOS and Linux (preview): `cargo build --release -p lilith-app -p lilith-hook` on the machine itself. `scripts/package-linux.sh` makes a tarball (`bin/`, `share/` with a `.desktop` entry), `scripts/package-macos.sh` makes an ad-hoc signed `Lilith.app` (menu bar only, no Dock icon). Linux build packages on Debian/Ubuntu: `libx11-dev libxkbcommon-x11-0 libgtk-3-dev libayatana-appindicator3-dev`. Differences from Windows: the bar, level pill, chat box and cards draw inside her window, the Claude panel is a text file opened in your editor, and audio plays through `afplay` / `pw-play` / `paplay` / `aplay`. `lilith-rs --headless-test out.png` checks the GPU path without the game files; `--window-test` opens the real window for 8 s.
 
 The installer is built with NSIS: `makensis -DVERSION=2.0.0 -DEXE=<lilith-rs.exe> -DHOOK=<lilith-hook.exe> -DEXTRACTOR=<extractor dir> -DOUT=<setup.exe> installer/lilith-rs.nsi`. The extractor is a PyInstaller build of `extract_lilith.py` (`scripts/build-extractor.py`, on Windows with Python 3.12). The 1.0.x Electron source stays in `lilith-pet/`.
 

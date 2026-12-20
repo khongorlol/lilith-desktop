@@ -1,33 +1,47 @@
 //! Settings (its own file, never 1.0.x's), the tray icon and the menu shared by the tray and a right-click on her
 //! (main.js buildMenu).
 use lilith_core::settings::{self as cfg, Settings};
+#[cfg(windows)]
 use lilith_life::i18n::t;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::Mutex;
+#[cfg(windows)]
 use windows::core::{w, HSTRING, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::*;
+#[cfg(windows)]
 use windows::Win32::UI::Shell::*;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 /// Bumped on every change; the render thread re-reads what it uses when it moves.
 pub static GEN: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(windows)]
 pub const WM_APP_TRAY: u32 = WM_APP + 3;
 
+#[cfg(windows)]
 pub fn dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LilithRust")
 }
+#[cfg(not(windows))]
+pub fn dir() -> std::path::PathBuf { crate::nix::data_dir() }
 fn file() -> std::path::PathBuf { dir().join("settings.json") }
 
 /// Load (first run: language from the Windows locale, like main.js app.getLocale()).
 pub fn load() -> Settings {
     let mut s = cfg::load(&file());
     if s.get("lang").is_none_or(Value::is_null) {
-        let mut b = [0u16; 85];
-        let n = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut b) } as usize;
-        let loc = String::from_utf16_lossy(&b[..n.saturating_sub(1)]);
+        #[cfg(windows)]
+        let loc = {
+            let mut b = [0u16; 85];
+            let n = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut b) } as usize;
+            String::from_utf16_lossy(&b[..n.saturating_sub(1)])
+        };
+        #[cfg(not(windows))]
+        let loc = crate::nix::locale();
         s.insert("lang".into(), cfg::lang_from_locale(&loc).into());
         let _ = cfg::save(&file(), &s);
     }
@@ -49,7 +63,7 @@ fn set(k: &str, v: Value) {
 }
 
 /// Drive folders for the menu: the current one, then every folder with a saved session (up to 8, existing only).
-fn cc_dirs(s: &Settings) -> Vec<String> {
+pub(crate) fn cc_dirs(s: &Settings) -> Vec<String> {
     let mut v: Vec<String> = Some(str_of(s, "ccDir")).into_iter().chain(s.get("ccSessions").and_then(Value::as_object).into_iter().flat_map(|m| m.keys().cloned())).collect();
     v.retain(|d| !d.is_empty() && std::path::Path::new(d).is_dir());
     v.dedup();
@@ -73,49 +87,50 @@ pub fn remember_session(dir: &str, id: &str) {
     set("ccSessions", Value::Object(m));
 }
 
-// ids: fixed ones, then ranges for radio groups
-const ID_QUIT: usize = 1;
-const ID_TUCK: usize = 2;
-const ID_CASUAL: usize = 3;
-const ID_PAJAMAS: usize = 4;
-const ID_RESET: usize = 5;
-const ID_FILE: usize = 6;
-const ID_TALK: usize = 7;
-const ID_STOP_CC: usize = 8;
-const ID_ABOUT: usize = 9;
-const ID_OPEN: usize = 10;       // + claude, codex, claude web, gpt web
-const ID_COPY_LOG: usize = 15;
-const ID_HOOK: usize = 16;
-const ID_PANEL: usize = 17;
-const ID_CC_PICK: usize = 18;
-const ID_CC_NEW: usize = 19;
-const ID_UPDATE: usize = 20;
-const ID_DEMO: usize = 21;      // + tour, reel, stop, debugger (21..=24)
-const ID_CC_DIR: usize = 950;    // + index into the recent Claude folders
-const ID_FILES: usize = 900;     // + index into the files list
-const ID_FLAG: usize = 100;      // + index into FLAGS
-const ID_SIZE: usize = 200;      // + index into SIZES
-const ID_SCREEN: usize = 300;    // 300 primary, 301 largest, 310 + monitor index
-const ID_QUALITY: usize = 400;
-const ID_VOICE: usize = 500;
-const ID_CHATTER: usize = 600;
-const ID_LANG: usize = 700;
-const ID_FPS: usize = 800;       // + index into FPS_CHOICES
+// ids: fixed ones, then ranges for radio groups (the Linux / macOS tray menu uses the same ids and pick())
+pub(crate) const ID_QUIT: usize = 1;
+pub(crate) const ID_TUCK: usize = 2;
+pub(crate) const ID_CASUAL: usize = 3;
+pub(crate) const ID_PAJAMAS: usize = 4;
+pub(crate) const ID_RESET: usize = 5;
+pub(crate) const ID_FILE: usize = 6;
+pub(crate) const ID_TALK: usize = 7;
+pub(crate) const ID_STOP_CC: usize = 8;
+pub(crate) const ID_ABOUT: usize = 9;
+pub(crate) const ID_OPEN: usize = 10;       // + claude, codex, claude web, gpt web
+pub(crate) const ID_COPY_LOG: usize = 15;
+pub(crate) const ID_HOOK: usize = 16;
+pub(crate) const ID_PANEL: usize = 17;
+pub(crate) const ID_CC_PICK: usize = 18;
+pub(crate) const ID_CC_NEW: usize = 19;
+pub(crate) const ID_UPDATE: usize = 20;
+pub(crate) const ID_DEMO: usize = 21;      // + tour, reel, stop, debugger (21..=24)
+pub(crate) const ID_CC_DIR: usize = 950;    // + index into the recent Claude folders
+pub(crate) const ID_FILES: usize = 900;     // + index into the files list
+pub(crate) const ID_FLAG: usize = 100;      // + index into FLAGS
+pub(crate) const ID_SIZE: usize = 200;      // + index into SIZES
+pub(crate) const ID_SCREEN: usize = 300;    // 300 primary, 301 largest, 310 + monitor index
+pub(crate) const ID_QUALITY: usize = 400;
+pub(crate) const ID_VOICE: usize = 500;
+pub(crate) const ID_CHATTER: usize = 600;
+pub(crate) const ID_LANG: usize = 700;
+pub(crate) const ID_FPS: usize = 800;       // + index into FPS_CHOICES
 
-const FLAGS: [(&str, &str); 6] = [("listen", "m.listen"), ("dayCycle", "m.day"), ("clockClothes", "m.clockClothes"), ("appAware", "m.appAware"), ("hideFullscreen", "m.hideFull"), ("alwaysOnTop", "m.top")];
-const QUALITIES: [&str; 3] = ["auto", "high", "low"];
-const FPS_CHOICES: [u32; 4] = [60, 120, 144, 200];
+pub(crate) const FLAGS: [(&str, &str); 6] = [("listen", "m.listen"), ("dayCycle", "m.day"), ("clockClothes", "m.clockClothes"), ("appAware", "m.appAware"), ("hideFullscreen", "m.hideFull"), ("alwaysOnTop", "m.top")];
+pub(crate) const QUALITIES: [&str; 3] = ["auto", "high", "low"];
+pub(crate) const FPS_CHOICES: [u32; 4] = [60, 120, 144, 200];
 /// Settings "fps": her frame-rate cap (the render thread reads FPS). 144 when missing or not one of the choices.
 pub static FPS: AtomicU32 = AtomicU32::new(144);
 pub fn fps_of(s: &Settings) -> u32 { s.get("fps").and_then(|v| v.as_u64()).map(|v| v as u32).filter(|v| FPS_CHOICES.contains(v)).unwrap_or(144) }
-const VOICES: [&str; 3] = ["jp", "cn", "off"];
-const CHATTERS: [&str; 3] = ["chatty", "normal", "quiet"];
+pub(crate) const VOICES: [&str; 3] = ["jp", "cn", "off"];
+pub(crate) const CHATTERS: [&str; 3] = ["chatty", "normal", "quiet"];
 
 /// What a menu pick asks of the app.
 pub enum Pick { None, Quit, Tuck, Talk, StopClaude, Outfit(&'static str), Relayout, Reload, Setup, Launch(&'static str), File(usize), CopyLog, Hook(bool), Panel, CcDir(String), CcPick, CcNew, Update, Demo(&'static str), Resize }
 
-const OPEN: [(&str, &str); 4] = [("claude", "m.claudeCli"), ("chatgpt", "m.codexCli"), ("claude-web", "m.claudeWeb"), ("chatgpt-web", "m.gptWeb")];
+pub(crate) const OPEN: [(&str, &str); 4] = [("claude", "m.claudeCli"), ("chatgpt", "m.codexCli"), ("claude-web", "m.claudeWeb"), ("chatgpt-web", "m.gptWeb")];
 
+#[cfg(windows)]
 unsafe fn item(m: HMENU, id: usize, text: &str, checked: bool, radio: bool) {
     let _ = AppendMenuW(m, MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED }, id, &HSTRING::from(text));
     if checked && radio {
@@ -126,6 +141,7 @@ unsafe fn item(m: HMENU, id: usize, text: &str, checked: bool, radio: bool) {
 
 /// monitors: display labels in order.
 /// files: what Claude worked on, newest first (path, edited).
+#[cfg(windows)]
 pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, driving: bool, screens: &[String], files: &[(String, bool)]) -> Pick {
     let s = get();
     let lang = str_of(&s, "lang");
@@ -225,7 +241,7 @@ pub fn show(hwnd: HWND, tucked: bool, pajamas: bool, driving: bool, screens: &[S
     }
 }
 
-fn pick(cmd: usize, s: &Settings) -> Pick {
+pub(crate) fn pick(cmd: usize, s: &Settings) -> Pick {
     match cmd {
         0 => Pick::None,
         ID_QUIT => Pick::Quit,
@@ -249,7 +265,13 @@ fn pick(cmd: usize, s: &Settings) -> Pick {
         ID_CASUAL => Pick::Outfit("casual"),
         ID_PAJAMAS => Pick::Outfit("pajamas"),
         ID_RESET => { set("pos", Value::Null); Pick::Relayout }
-        ID_FILE => { unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(file().as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); } Pick::None }
+        ID_FILE => {
+            #[cfg(windows)]
+            unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(file().as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL); }
+            #[cfg(not(windows))]
+            crate::nix::open_path(&file().to_string_lossy());
+            Pick::None
+        }
         c if (ID_FLAG..ID_FLAG + FLAGS.len()).contains(&c) => { let k = FLAGS[c - ID_FLAG].0; set(k, (!flag(s, k)).into()); Pick::None }
         c if (ID_SIZE..ID_SIZE + cfg::SIZES.len()).contains(&c) => { set("sizeFrac", 0.into()); set("size", cfg::SIZES[c - ID_SIZE].0.into()); Pick::Resize }
         ID_SCREEN => { set("display", "primary".into()); set("pos", Value::Null); Pick::Reload }
@@ -265,6 +287,7 @@ fn pick(cmd: usize, s: &Settings) -> Pick {
 }
 
 /// Tray icon from the app icon (PNG data straight into an HICON; the shell scales it).
+#[cfg(windows)]
 pub fn add_tray(hwnd: HWND) {
     static ICON: &[u8] = include_bytes!("../assets/icon.png");   // original art (crescent + sparkle), no game artwork
     unsafe {
@@ -276,6 +299,7 @@ pub fn add_tray(hwnd: HWND) {
     }
 }
 
+#[cfg(windows)]
 pub fn remove_tray(hwnd: HWND) {
     let nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
     unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &nid); }

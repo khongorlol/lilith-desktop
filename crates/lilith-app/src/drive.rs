@@ -12,10 +12,17 @@ pub enum DriveEv { Cc(Event), Exited }
 
 pub struct Drive { child: Child, stdin: ChildStdin, pub dir: PathBuf }
 
-/// claude.exe, else claude.cmd (npm installs), on PATH.
+/// claude.exe, else claude.cmd (npm installs), on PATH (Linux / macOS: claude).
 fn find_claude() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    ["claude.exe", "claude.cmd"].iter().find_map(|n| std::env::split_paths(&path).map(|d| d.join(n)).find(|p| p.is_file()))
+    #[cfg(windows)]
+    let names = ["claude.exe", "claude.cmd"];
+    #[cfg(not(windows))]
+    let names = ["claude"];
+    // an app started from the desktop often has a short PATH: the usual install folders too
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let extra = if cfg!(windows) { vec![] } else { vec![home.join(".local/bin"), home.join(".claude/local"), home.join(".npm-global/bin"), "/opt/homebrew/bin".into(), "/usr/local/bin".into()] };
+    names.iter().find_map(|n| std::env::split_paths(&path).chain(extra.iter().cloned()).map(|d| d.join(n)).find(|p| p.is_file()))
 }
 
 /// Lilith's notes for Claude (appended to its system prompt).

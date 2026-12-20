@@ -83,14 +83,33 @@ fn play_mem(b: &[u8]) -> bool {
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     unsafe { PlaySoundW(windows::core::PCWSTR(b.as_ptr().cast()), None, SND_ASYNC | SND_MEMORY | SND_NODEFAULT).as_bool() }
 }
-#[cfg(not(windows))]
-fn play_mem(_: &[u8]) -> bool { true }
 #[cfg(windows)]
 fn stop_all() { unsafe { let _ = windows::Win32::Media::Audio::PlaySoundW(None, None, windows::Win32::Media::Audio::SND_ASYNC); } }
+
+// Linux / macOS: the system's own player (afplay; pw-play, paplay or aplay), one at a time like PlaySound.
 #[cfg(not(windows))]
-fn play_file(_: &Path) -> bool { true }
+static PLAYER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 #[cfg(not(windows))]
-fn stop_all() {}
+fn stop_all() { if let Some(mut c) = PLAYER.lock().unwrap().take() { let _ = c.kill(); let _ = c.wait(); } }
+#[cfg(not(windows))]
+fn play_file(path: &Path) -> bool {
+    use std::process::{Command, Stdio};
+    stop_all();
+    let players: &[&str] = if cfg!(target_os = "macos") { &["afplay"] } else { &["pw-play", "paplay", "aplay"] };
+    for p in players {
+        let mut c = Command::new(p);
+        if *p == "aplay" { c.arg("-q"); }
+        if let Ok(child) = c.arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() { *PLAYER.lock().unwrap() = Some(child); return true; }
+    }
+    false
+}
+#[cfg(not(windows))]
+fn play_mem(b: &[u8]) -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    static N: AtomicU32 = AtomicU32::new(0);   // two files in turn: the one playing is never rewritten under its player
+    let f = crate::nix::data_dir().join(format!("clip{}.wav", N.fetch_add(1, SeqCst) % 2));
+    std::fs::write(&f, b).is_ok() && play_file(&f)
+}
 
 #[cfg(test)]
 mod tests {

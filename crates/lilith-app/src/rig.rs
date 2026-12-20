@@ -59,7 +59,7 @@ pub struct Page { pub w: u32, pub h: u32, pub rgba: Option<Vec<u8>>, pub bc3: Op
 pub struct Bc3Page { pub w: u32, pub h: u32, pub uv_scale: [f32; 2], pub levels: Vec<Vec<u8>> }
 
 /// Premultiplied box-filter halving (exact for PMA); odd edges repeat the last texel.
-fn half(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+pub(crate) fn half(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
     let mut out = vec![0u8; (nw * nh * 4) as usize];
     for y in 0..nh { for x in 0..nw {
