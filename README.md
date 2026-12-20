@@ -28,7 +28,7 @@ The creators had already given her the model, the animations, the voices, and al
 
 So I added Claude Code reactions, time awareness, music controls, and optional local chat. I'm trying to keep what made her feel like Lilith in the first place, especially her original voice and interactions.
 
-> **Lilith:** “He says it's a project. I think he just wanted me to stay a little longer.”
+> **Lilith:** “They say it's a project. I think they just wanted me to stay a little longer.”
 
 I still want you to get the game and support its creators. This companion prepares its character assets from **your own installed copy**. Their character work is theirs; the added desktop behavior is my part.
 
