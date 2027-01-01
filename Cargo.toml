@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "unstable-locales"] }
+lilith-core = { path = "crates/lilith-core" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# rusty_spine 0.8.0 with one fix: weighted meshes with more than 5 bones per vertex overflowed the heap
+# while reading Lilith.skel (see the "Lilith patch" comment in vendor/rusty_spine/src/c/spine_c.rs).
+[patch.crates-io]
+rusty_spine = { path = "vendor/rusty_spine" }

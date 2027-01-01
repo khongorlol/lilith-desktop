@@ -1,3 +1,17 @@
+# 2.0.0 — Native rewrite
+
+Lilith rebuilt as a native Windows app (Rust, Direct3D 11, DirectComposition), side by side with 1.0.x.
+
+- One process, about 205-220 MB on the test PC (1.0.3: about 808 MB across seven processes). Dragging trails the cursor by about 2 px (1.0.3: 15 px).
+- Mouse wheel over her sets her voice volume; Ctrl + wheel resizes her smoothly on the GPU with her feet in place, one window resize at the end, and her Grow / Shrink / MaxSize lines. A pill above her head shows both.
+- Claude Code Drive mode: Claude runs through her (`Ctrl+Alt+K` or `/cc`), every tool asks first on a card, the Claude panel shows its output, and she narrates each turn. Claude gets her own tools (say, emote, ask, notify).
+- Claude hooks without Node.js (native `lilith-hook.exe`). When a task finishes she sums up Claude's reply in one line (Ollama), and a click shows the full reply.
+- Everything from 1.0.3: the game's voices, dialogue and reactions, life behaviours (sofa, walks, snack, sleep, sitting and lying on title bars), outfits and the clock, Spotify sway and controls, sparkle tuck, local chat, setup questions, demo tour and reel.
+- Dates and times in her lines follow her language (18 languages). Sound clips fade in and out over 12 ms.
+- The setup bundles the extraction tool (no Python needed), takes over 1.0.x settings once, updates from GitHub with a SHA-256 check, and keeps your settings and assets on uninstall.
+- New original app icon; no game artwork is shipped.
+- Unsigned Windows x64 build. Requires your own installed copy of the game for the one-time asset preparation.
+
 # 1.0.3 — Stable sleep and setup poses
 
 - Normal naps start covered and no longer randomly remove the blanket.

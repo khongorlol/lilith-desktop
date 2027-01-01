@@ -241,3 +241,14 @@ A live source launch with an intentionally unavailable Ollama endpoint was rejec
 
 
 
+
+## 2.0 Rust migration: Phase 0 start — 2026-12-19
+
+Not a release. 1.0.x Electron stays the released build until Phase 6 passes (docs/RUST_MIGRATION_PLAN.md section 7).
+
+Added a Cargo workspace (`crates/`) beside the unchanged `lilith-pet/` Electron app:
+`lilith-core` (settings + layout/tuck/landing, day, apps, slim, stability, profile, Claude hook install/uninstall, first-run Steam scan, hook receiver), `lilith-hook` (replaces `lilith-hook.js`, no Node), `lilith-cc` (Drive mode stream-json parser and command builder).
+
+Automated: `cargo test --workspace` on Linux, 23 tests passed, including the JS self-checks of settings.js, day.js, apps.js, stability.js and firstrun.js ported 1:1, an end-to-end test of the hook binary against the receiver, and layout/tuck numbers pinned to settings.js output. `cargo check --target x86_64-pc-windows-gnu` passed. The Windows CI job (`.github/workflows/rust.yml`) has not run yet.
+
+NOT DONE / NOT OBSERVED: `scripts/measure.ps1` baseline on the 1.0.3 install (needs the Windows machine); Claude stream-json fixtures (`scripts/record-cc-fixtures.ps1`, needs the machine and a Claude login; `lilith-cc` message shapes are from the documented protocol until then); nothing visual, drag, audio or installer related.
