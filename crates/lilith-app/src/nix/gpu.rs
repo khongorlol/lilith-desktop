@@ -217,7 +217,15 @@ impl Gfx {
                 let st = match s.get_current_texture() {
                     C::Success(t) | C::Suboptimal(t) => t,
                     C::Outdated | C::Lost => { s.configure(&self.device, &self.config); match s.get_current_texture() { C::Success(t) | C::Suboptimal(t) => t, _ => return Err("surface lost".into()) } }
-                    _ => return Err("no frame (timeout or occluded)".into()),
+                    // hidden / occluded (macOS: another Space, a minimized or covered window) or a slow compositor:
+                    // draw this frame into a scratch target and show nothing; not an error (it ended the app before)
+                    _ => {
+                        std::thread::sleep(std::time::Duration::from_millis(16));
+                        let t = Self::target(&self.device, self.config.format, self.size.0, self.size.1);
+                        let v = t.create_view(&Default::default());
+                        self.frame = Some((None, v, enc));
+                        return Ok(());
+                    }
                 };
                 let v = st.texture.create_view(&Default::default());
                 (Some(st), v)

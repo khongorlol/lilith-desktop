@@ -1,3 +1,13 @@
+# Unreleased — macOS and Linux (preview)
+
+- Windows only for now: macOS and Linux are untested and have no downloads yet.
+- Lilith builds and runs from source on macOS (Metal) and Linux (X11 / XWayland, Vulkan or OpenGL). Windows is unchanged.
+- Same tray menu, hotkeys, settings, voice, music controls, Claude hooks and Drive mode. The bar, pill, chat box and cards draw inside her window.
+- Packaging scripts: Linux tarball with a `.desktop` entry, macOS menu-bar `Lilith.app`.
+- `--headless-test` and `--window-test` check the GPU path and the window without game files.
+- Frame-rate cap (tray Settings > Frame rate: 60 / 120 / 144 / 200 fps), also on Windows.
+- Checked: workspace tests, GPU self-test and window test on Linux (software GPU, virtual screen), Windows build, macOS compile check. Not yet run on a real Mac or Linux desktop with the game.
+
 # 2.0.0 — Native rewrite
 
 Lilith rebuilt as a native Windows app (Rust, Direct3D 11, DirectComposition), side by side with 1.0.x.

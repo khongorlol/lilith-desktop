@@ -12,6 +12,8 @@ out=target/dist/lilith-desktop-$ver-linux-$arch
 rm -rf "$out"; mkdir -p "$out/bin" "$out/share/lilith-desktop" "$out/share/applications" "$out/share/icons/hicolor/256x256/apps"
 cp target/release/lilith-rs target/release/lilith-hook "$out/bin/"
 cp extract_lilith.py lilith_text.py "$out/share/lilith-desktop/"
+python3 scripts/build-extractor.py   # bundled extractor: no Python needed by the player
+cp -r target/extractor/lilith-extractor "$out/share/lilith-desktop/extractor"
 cp crates/lilith-app/assets/icon.png "$out/share/icons/hicolor/256x256/apps/lilith-desktop.png"
 cp README.md THIRD_PARTY_NOTICES.md "$out/share/lilith-desktop/"
 cp -r licenses "$out/share/lilith-desktop/"

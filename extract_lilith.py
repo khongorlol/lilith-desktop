@@ -22,7 +22,9 @@ from lilith_text import mono_header, read_dialogue_lines, read_string_table, rea
 
 GAME = sys.argv[1] if len(sys.argv) > 1 else r'C:\Program Files (x86)\Steam\steamapps\common\The NOexistenceN of Lilith'
 OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(os.path.expanduser('~'), 'LilithRip')
-D = os.path.join(GAME, 'Lilith_Data')
+D = next((d for d in (os.path.join(GAME, 'Lilith_Data'), os.path.join(GAME, 'Lilith.app', 'Contents', 'Resources', 'Data'),
+                      os.path.join(GAME, 'Contents', 'Resources', 'Data'), GAME)
+          if os.path.isfile(os.path.join(d, 'resources.assets'))), os.path.join(GAME, 'Lilith_Data'))
 SKIP_VOICE = '--no-voice' in sys.argv
 
 def mk(*p):
