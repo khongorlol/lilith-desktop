@@ -13,7 +13,7 @@ pub fn wav_secs(bytes: &[u8]) -> Option<f64> {
         let id = &bytes[i..i + 4];
         let n = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().ok()?) as usize;
         if id == b"fmt " && i + 20 <= bytes.len() { rate = u32::from_le_bytes(bytes[i + 16..i + 20].try_into().ok()?); }
-        if id == b"data" { return (rate > 0).then(|| n as f64 / rate as f64); }
+        if id == b"data" { return (rate > 0).then_some(n as f64 / rate as f64); }
         i += 8 + n + (n & 1);
     }
     None
